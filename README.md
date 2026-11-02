@@ -1,0 +1,230 @@
+# cu-atspi
+
+Shared Rust library that gives the [claude-desktop-extra](https://github.com/patrickjaja/claude-desktop-extra) Computer Use bridges (`x11-bridge`, `kwin-portal-bridge`, `gnome-portal-bridge`, `wlroots-bridge`) access to app controls through the desktop accessibility bus (AT-SPI): read a window's buttons, fields and menus (role, name, states, value, position) and act on them (press, focus, set text).
+
+It is a library. Each bridge wraps it in four subcommands (`ax-enable`, `ax-restore`, `ax-find`, `ax-action`) and an `atspi` key in `doctor`. Bridges print the results below as JSON.
+
+## Use from a bridge
+
+```toml
+[dependencies]
+cu-atspi = { git = "https://github.com/patrickjaja/cu-atspi", rev = "<pinned rev>" }
+```
+
+```rust
+// async (bridge already runs tokio: kwin, gnome)
+pub async fn doctor() -> AtspiDoctor;
+pub async fn enable(holder_pid: u32) -> Result<Outcome<EnableResult>>;
+pub async fn restore(holder_pid: u32) -> Result<Outcome<RestoreResult>>;
+pub async fn find(req: &FindRequest) -> Result<Outcome<FindResult>>;
+pub async fn action(element_ref: &str, action: &Action, scope: &str) -> Result<Outcome<ActionResult>>;
+
+// blocking (x11, wlroots): same functions in cu_atspi::blocking.
+// Each call runs on its own thread with a current-thread tokio runtime,
+// so it is also safe to call from inside a runtime.
+pub fn blocking::doctor() -> AtspiDoctor;
+pub fn blocking::enable(holder_pid: u32) -> Result<Outcome<EnableResult>>;
+pub fn blocking::restore(holder_pid: u32) -> Result<Outcome<RestoreResult>>;
+pub fn blocking::find(req: &FindRequest) -> Result<Outcome<FindResult>>;
+pub fn blocking::action(element_ref: &str, action: &Action, scope: &str) -> Result<Outcome<ActionResult>>;
+```
+
+- `Ok(Outcome::Ok(v))`: print `v`, exit 0.
+- `Ok(Outcome::Unavailable(u))`: print `{"unavailable": "<reason>", "hint": "..."}`, exit 0. The caller passes it to the model.
+- `Err(e)`: unexpected runtime failure. Message on stderr, exit 1 (contract v1).
+
+Request types (all fields optional, `Default` + serde):
+
+```rust
+pub struct WindowHint {
+    pub id: Option<String>,          // echoed into the result
+    pub output: Option<String>,      // echoed into the result
+    pub pid: Option<u32>,            // X11 _NET_WM_PID, KWin pid, sway/Hyprland IPC
+    pub app_id: Option<String>,      // Wayland app id / desktop file name
+    pub wm_class: Option<String>,    // WM_CLASS / KWin resourceClass
+    pub title: Option<String>,
+    pub rect_screen_logical: Option<Rect>,         // decorated window rect, global logical px
+    pub client_rect_screen_logical: Option<Rect>,  // client rect when known (KWin clientGeometry)
+    pub x11: bool,                                 // AT-SPI SCREEN coords are global
+}
+
+pub struct FindRequest {
+    pub window: WindowHint,
+    pub role: Option<String>,           // "AXButton", "button", "push button", "push_button"
+    pub title_contains: Option<String>, // name or description, case-insensitive
+    pub all: bool,                      // --all: not only interactive elements
+    pub include_hidden: bool,           // also walk elements that are not `showing`
+    pub max_nodes: Option<usize>,       // default 300, max 2000
+    pub max_depth: Option<u32>,         // default 32, max 64
+}
+
+pub enum Action { Click, Focus, SetText(String) }
+```
+
+Bridges read the text for `SetText` from stdin, never from argv (argv is visible in `ps`).
+
+`holder_pid` is a long-lived process that needs accessibility on (the Claude main process), not the short-lived bridge process. `scope` is the opaque string `find` returned; the bridge passes it through as `--scope <s>`.
+
+Deadlines: `find` 10 s, `action` 8 s, `enable`/`restore` 8 s, `doctor` 5 s (whole operation). Real D-Bus concurrency is bounded by a 32-permit semaphore per operation.
+
+### Bridge CLI surface
+
+All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
+
+```
+<bridge> ax-enable  --holder-pid <pid>
+<bridge> ax-restore --holder-pid <pid>
+<bridge> ax-find    --window <id> [--role R] [--title-contains T] [--all] [--include-hidden] [--max-nodes N] [--max-depth N]
+<bridge> ax-action  --scope <scope> --ref <ref> --action click|focus|set-text      # set-text: text on stdin
+```
+
+The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in place of `--window`. Unavailable results print JSON and exit 0; bad usage (including invalid UTF-8 on the set-text stdin) exits 2.
+
+## JSON shapes
+
+`doctor.atspi` (never fails, never activates the a11y bus):
+
+```json
+{"bus": true, "is_enabled": false, "screen_reader": false}
+{"bus": true, "is_enabled": true, "screen_reader": false, "lease_holders": 2}
+{"bus": true, "is_enabled": false, "screen_reader": false, "lease_holders": 0, "restored_stale_lease": true}
+{"bus": false, "is_enabled": false, "screen_reader": false, "error": "session bus: ..."}
+```
+
+`ax-enable --holder-pid <pid>`:
+
+```json
+{"previous": false, "changed": true, "screen_reader": false, "holders": 1}
+{"previous": false, "changed": false, "screen_reader": false, "reason": "joined", "holders": 2}
+{"previous": true, "changed": false, "screen_reader": false, "reason": "already_enabled", "holders": 0}
+{"previous": false, "changed": false, "screen_reader": true, "reason": "screen_reader_active", "holders": 0}
+```
+
+`ax-restore --holder-pid <pid>` (always call it for a holder that called `ax-enable`; it is a no-op when there is nothing of ours):
+
+```json
+{"restored": true, "is_enabled": false, "holders_left": 0}
+{"restored": false, "is_enabled": true, "reason": "other_holders", "holders_left": 1}
+{"restored": false, "is_enabled": true, "reason": "nothing_to_restore", "holders_left": 0}
+{"restored": false, "is_enabled": false, "reason": "not_ours", "holders_left": 0}
+{"restored": false, "is_enabled": true, "reason": "screen_reader_active", "holders_left": 0}
+```
+
+`ax-find`:
+
+```json
+{
+  "app": {"name": "mousepad", "pid": 4242, "toolkit": "GTK"},
+  "matched_by": "pid",
+  "scope": "v1|:1.42|/org/a11y/atspi/accessible/1|4242",
+  "window": {"id": "0x3a00007", "title": "Untitled 1 - Mousepad",
+             "ref": ":1.42/org/a11y/atspi/accessible/1",
+             "rect_screen": {"x": 100, "y": 50, "width": 800, "height": 600},
+             "frame_class": "x11_global"},
+  "coords": "screen",
+  "elements": [
+    {"index": 1, "ref": ":1.42/org/a11y/atspi/accessible/2", "role": "push button",
+     "ax_role": "AXButton", "name": "Save", "actions": ["click"],
+     "rect_window": {"x": 0, "y": 0, "width": 80, "height": 30},
+     "rect_screen": {"x": 100, "y": 50, "width": 80, "height": 30}},
+    {"index": 3, "ref": ":1.42/org/a11y/atspi/accessible/4", "role": "entry",
+     "ax_role": "AXTextField", "name": "Name", "states": ["focused", "editable"],
+     "actions": ["activate"], "value": "draft"},
+    {"index": 4, "ref": ":1.42/org/a11y/atspi/accessible/5", "role": "password text",
+     "ax_role": "AXSecureTextField", "name": "Password", "states": ["editable"],
+     "value_redacted": true}
+  ],
+  "truncated": true,
+  "truncated_reason": "nodes",
+  "total_seen": 300
+}
+```
+
+- `index` is the element's BFS position in the window walk (window frame = 0), stable for an unchanged tree.
+- `ref` is `<bus name><object path>`; pass it to `ax-action`.
+- `role` is the AT-SPI role name, `ax_role` the AX-style name. Show them as `AXButton (push button)`; the role filter accepts either.
+- `states` lists only `focused checked indeterminate pressed selected expanded collapsed editable read_only multi_line required invalid_entry has_popup modal active`, plus `disabled` and `hidden`.
+- `rect_window` is informational when `coords` is `"window_only"`: on XWayland it is in X11 physical px, and it counts from the frame (GTK) or from the client area (Qt), so do not compute click points from it there.
+- Unless `include_hidden` is set, only `showing` elements are returned, and elements that lie fully outside their nearest scrolling ancestor (scroll pane, viewport, list, tree, table, document; nested ones intersected) are dropped, falling back to the window frame. Rows scrolled out of view still report `showing`, so this is what removes them.
+- `coords` is `"screen"` when the frame mapping is known (then `rect_screen` is set) and `"window_only"` otherwise (`rect_window` only, relative to the window frame).
+- `truncated_reason`: `nodes`, `depth` or `deadline` (5 s); absent when not truncated.
+- `matched_by`: `pid`, `app_id` or `name`. `app_id`/`name` while the hint carried a pid means no accessible app had that pid (Flatpak proxy, helper process); treat it with suspicion.
+- `scope`: opaque, pass unchanged to `ax-action --scope`.
+
+`ax-action`:
+
+```json
+{"ok": true, "action": "click", "method": "action:click", "post": {"focused": false}}
+{"ok": null, "action": "click", "method": "dispatched"}
+{"ok": false, "action": "set_text", "method": "delete_insert", "error": "InsertText failed; the previous text was put back", "post": {"focused": true, "value": "old"}}
+{"ok": true, "action": "set_text", "method": "set_text_contents", "post": {"focused": true, "value": "hello"}}
+{"ok": true, "action": "focus", "method": "grab_focus", "post": {"focused": true, "checked": false}}
+```
+
+`unavailable` reasons:
+
+| reason | meaning |
+|---|---|
+| `no_atspi_bus` | no session bus, `org.a11y.Bus` neither running nor activatable, or the registry is missing |
+| `app_not_found` | no accessible app matched by pid or app id / WM_CLASS, or none of its windows matches the title (hint says whether IsEnabled is off) |
+| `ambiguous_window` | several windows of the matched app matched; `candidates` lists their titles (never titles of other apps) |
+| `no_tree_exposed` | the app exposes only a window skeleton (Chromium/Electron without `--force-renderer-accessibility`) |
+| `stale_element` | the ref no longer resolves, the object is `defunct`, or the app's pid changed since `find` |
+| `out_of_scope` | the ref is not inside the window of the `scope` (other bus, or its Parent chain does not reach the window within 64 steps) |
+| `no_action` | no click-like action (`candidates` lists the element's actions) or no focus support |
+| `not_editable` | `set_text` on something that is not editable text |
+| `screen_reader_active` | (in `ax-enable`/`ax-restore` as `reason`) a screen reader runs, nothing was changed |
+
+## Behavior
+
+**IsEnabled lease.** at-spi-bus-launcher persists `IsEnabled` into the GSettings key `org.gnome.desktop.interface toolkit-accessibility`, so a value we set outlives us. `enable(holder)` reads IsEnabled and the screen-reader state: a lease of ours exists and IsEnabled is still true -> join it; screen reader active -> change nothing; already enabled without a lease -> change nothing (not ours, never restored); else write the lease, then set `IsEnabled=true`. `restore(holder)` drops the holder (and dead holders) and writes `false` only when no live holder is left, the value is still our `true`, and no screen reader runs. A crash is healed: a lease whose holders are all dead is restored by the next `doctor` (only when the a11y bus is running, since doctor never activates it) or adopted by the next `enable`. If the IsEnabled write fails or times out, the lease is kept, because the write may still land; the next restore or sweep resolves it. Holders are `(pid, start time)` from `/proc/<pid>/stat`, so a reused pid counts as dead. The lease is `$XDG_STATE_HOME/cu-atspi/bus-<hash>/is-enabled-lease.json` (fallback `~/.local/state/cu-atspi/...`), keyed by the session bus address without its `guid` (stable for the systemd user bus, separate for nested or private buses such as dbus-run-session), and is always changed under an exclusive lock on `lease.lock`. `ScreenReaderEnabled` is never written. Restoring writes an explicit `false`: where `toolkit-accessibility` was unset before, it is now set to its default value. Resetting it to "unset" would need the dconf writer protocol or the dconf CLI, which we do not use; the effective value is the same.
+
+**Mid-session toggles by the user are not preserved.** If the user turns accessibility on while we hold the lease, our final restore turns it off again; if the user turns it off, the lease is void and the next `enable` turns it on again. AT-SPI does not report who changed the value, so a user change cannot be told apart from ours.
+
+**Screen reader detection.** Any of: the `ScreenReaderEnabled` property (read only; at-spi2-core 2.62 removed it, a missing property counts as unknown, not off), GNOME's `screen-reader-enabled` through the settings portal (only when the portal already runs), or an `orca`/`odilia` process of the same user in `/proc`.
+
+**Lookup.** App roots from the registry; pid per app through `GetConnectionCredentials` (the dbus-broker a11y bus of at-spi2-core 2.62 rejects `GetConnectionUnixProcessId`), with `GetConnectionUnixProcessId` as fallback. Apps are matched by pid, else by app id / WM_CLASS against the AT-SPI app name; a hint without pid, app id or WM_CLASS matches nothing. Pids are read first and names only for the apps still in question. Windows of the selected apps only: showing toplevels, title exact, then case-insensitive, then unique substring, then the unique window name contained in the WM title (titles compared with whitespace runs collapsed and Unicode dashes folded to `-`); an app matched by pid with exactly one showing window takes that window even when the title differs; a tie is broken by geometry on X11, otherwise `ambiguous_window`. A title that matches no rule is `app_not_found`, never another window. A hint with only a title selects nothing.
+
+**Walk.** BFS from the window frame, 16 nodes in flight, subtrees of non-`showing` nodes skipped unless `include_hidden`. Interactive = has an action, is editable, focusable or selectable. A role filter replaces the interactive filter.
+
+**Redaction.** `password text` roles and editable fields labelled like a secret (password, passphrase, PIN, token, API key) never have their text read: `value_redacted: true`. `terminal` roles: name only. The taint is inherited: descendants of a secret are redacted, descendants of a terminal lose value and name. `set_text` never reads the old text of a secret (so it cannot roll back there). Values are capped at 200 characters. Text for `set_text` comes from the caller and is never echoed.
+
+**Frame classification.** X11: SCREEN coordinates are used as global only when the frame lines up with the bridge's window (or client) rect; a toolkit scale the X server does not know (`GDK_SCALE`, `QT_SCALE_FACTOR`) makes them disagree, and the result is `window_only`. Non-X11: the frame's SCREEN extents are compared with the bridge's window rect (and client rect when given) within 2 px: `global_frame` (= decorated rect), `global_client` (= client rect, or inside the decorated rect with plausible border/title-bar gaps and not at the origin), `client_local` (at 0,0 with the client size, or the window size for undecorated windows). Only a unique offset counts; else `unknown` and `coords: "window_only"`.
+
+**Actions.** Each action re-resolves the ref and checks the scope first: same unique bus, same peer pid as at `find`, and a Parent chain (at most 64 steps) that reaches the scoped window. `click`: first of `click`, `press`, `activate`, `jump`, `toggle`, `ShowMenu`, `open` (case-insensitive, by that priority; Qt menu-bar items expose only `ShowMenu`). `focus`: `Component.GrabFocus`. A reply that does not come within 2 s (a modal dialog opened by the action blocks it) is `{"ok": null, "method": "dispatched"}`. `set_text`: `EditableText.SetTextContents`, fallback `DeleteText` + `InsertText` (length in bytes); if the insert fails, the old text is put back when it was readable and the failure is reported in `error`.
+
+**No runtime tools.** Everything is raw zbus calls with 2 s timeouts. No `busctl`, `gsettings` or `gdbus`. No atspi-connection: its `p2p` enumeration aborts on one AppArmor-confined peer.
+
+## Linux behavior
+
+| Axis | Behavior |
+|---|---|
+| X11 (any WM) | full: tree + screen positions + actions |
+| KDE Plasma Wayland | full when frame classification succeeds; else `window_only` |
+| GNOME Wayland | tree + actions; positions `window_only` |
+| wlroots (sway/Hyprland/river/labwc) | tree + actions; positions from sway/Hyprland IPC when the bridge has them, else `window_only` |
+| XWayland apps on Wayland | AT-SPI SCREEN coords are real for X clients; classification handles it |
+| Background display (Xvfb/headless) | apps there join the same a11y bus if launched with the session env; untested |
+| Arch / Fedora / RHEL 9 / Ubuntu 22.04+ / Debian 12 | needs at-spi2-core (pulled in by GTK); absent -> `no_atspi_bus` |
+| NixOS | at-spi2-core comes with the GTK closure; bus activation via the user's session |
+| AppImage | bridges stay static musl, no new runtime deps; the a11y bus is the host's |
+| Flatpak'd target apps | their a11y bus proxy exposes the app tree (pid may be the proxy's; name match is the fallback); works or `no_tree_exposed` |
+| Snap / AppArmor-confined peers | no p2p, so one confined peer cannot abort enumeration |
+| Screen reader users | nothing is toggled; tree reads still work (the bus is already on) |
+| aarch64 | same crate, musl cross-build in CI |
+| glibc floor | pure Rust; x11/kwin/wlroots stay static musl, gnome keeps its floor |
+| No distro tool dependencies | no busctl/gsettings/gdbus at runtime |
+
+## Development
+
+```bash
+cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
+cargo build --release --target x86_64-unknown-linux-musl
+scripts/integration-test.sh   # live test: needs dbus-run-session, at-spi2-core, Xvfb, python3-gi + GTK3
+```
+
+The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, stale refs after the app exits, and `IsEnabled` restored exactly once.
+
+## License
+
+MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE).

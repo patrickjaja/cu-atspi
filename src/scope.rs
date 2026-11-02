@@ -1,0 +1,182 @@
+//! Action scope: an element ref may only be acted on inside the window that
+//! `find` resolved. The scope travels as one opaque string
+//! `v1|<unique bus name>|<window object path>|<peer pid or ->`.
+
+use std::future::Future;
+
+use crate::bus::{CallError, ObjRef};
+
+/// Longest Parent chain walked from an element up to its window.
+pub const MAX_PARENT_STEPS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub bus: String,
+    pub window_path: String,
+    pub pid: Option<u32>,
+}
+
+impl Scope {
+    pub fn encode(&self) -> String {
+        let pid = self.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
+        format!("v1|{}|{}|{}", self.bus, self.window_path, pid)
+    }
+
+    /// Only unique bus names (`:1.42`) are accepted: a well-known name can
+    /// move to another process.
+    pub fn parse(s: &str) -> Option<Scope> {
+        let mut parts = s.split('|');
+        if parts.next()? != "v1" {
+            return None;
+        }
+        let bus = parts.next()?;
+        let path = parts.next()?;
+        let pid = parts.next()?;
+        if parts.next().is_some() || !bus.starts_with(':') {
+            return None;
+        }
+        let window = ObjRef::parse(&format!("{bus}{path}"))?;
+        let pid = match pid {
+            "-" => None,
+            p => Some(p.parse().ok()?),
+        };
+        Some(Scope {
+            bus: window.bus,
+            window_path: window.path,
+            pid,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeCheck {
+    Inside,
+    /// Not under the scoped window (other app, other window, or too deep).
+    Outside,
+    /// The object vanished during the walk.
+    Gone,
+}
+
+/// Static part: same unique bus.
+pub fn same_bus(scope: &Scope, element: &ObjRef) -> bool {
+    scope.bus.starts_with(':') && element.bus == scope.bus
+}
+
+/// Walk `Parent` from `element` (at most [`MAX_PARENT_STEPS`]) until the
+/// scoped window path is reached on the same bus.
+pub async fn reaches_window<F, Fut>(scope: &Scope, element: &ObjRef, parent: F) -> ScopeCheck
+where
+    F: Fn(ObjRef) -> Fut,
+    Fut: Future<Output = Result<ObjRef, CallError>>,
+{
+    if !same_bus(scope, element) {
+        return ScopeCheck::Outside;
+    }
+    let mut cur = element.clone();
+    for _ in 0..=MAX_PARENT_STEPS {
+        if cur.path == scope.window_path {
+            return ScopeCheck::Inside;
+        }
+        match parent(cur).await {
+            Ok(p) if !p.is_null() && p.bus == scope.bus => cur = p,
+            Ok(_) => return ScopeCheck::Outside,
+            Err(CallError::Gone(_)) => return ScopeCheck::Gone,
+            Err(_) => return ScopeCheck::Outside,
+        }
+    }
+    ScopeCheck::Outside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn r(bus: &str, path: &str) -> ObjRef {
+        ObjRef {
+            bus: bus.into(),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn encode_parse_round_trip_and_rejects() {
+        let s = Scope {
+            bus: ":1.42".into(),
+            window_path: "/org/a11y/atspi/accessible/1".into(),
+            pid: Some(4242),
+        };
+        assert_eq!(s.encode(), "v1|:1.42|/org/a11y/atspi/accessible/1|4242");
+        assert_eq!(Scope::parse(&s.encode()), Some(s.clone()));
+        let none = Scope { pid: None, ..s };
+        assert_eq!(Scope::parse(&none.encode()), Some(none));
+        for bad in [
+            "",
+            "v2|:1.42|/a|1",
+            "v1|org.a11y.atspi.Registry|/a|1",
+            "v1|:1.42|/a|x",
+            "v1|:1.42|/a|1|extra",
+            "v1|:1.42|not-a-path|1",
+        ] {
+            assert_eq!(Scope::parse(bad), None, "{bad}");
+        }
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn parent_walk() {
+        let scope = Scope {
+            bus: ":1.3".into(),
+            window_path: "/w".into(),
+            pid: None,
+        };
+        let tree: HashMap<&str, ObjRef> = [
+            ("/btn", r(":1.3", "/box")),
+            ("/box", r(":1.3", "/w")),
+            ("/w", r(":1.3", "/org/a11y/atspi/accessible/root")),
+            ("/other", r(":1.3", "/w2")),
+            ("/w2", r(":1.3", "/org/a11y/atspi/accessible/root")),
+            (
+                "/org/a11y/atspi/accessible/root",
+                r("", "/org/a11y/atspi/null"),
+            ),
+            ("/loop", r(":1.3", "/loop")),
+        ]
+        .into();
+        let parent = |o: ObjRef| {
+            let next = tree.get(o.path.as_str()).cloned();
+            async move { next.ok_or_else(|| CallError::Gone("gone".into())) }
+        };
+        rt().block_on(async {
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/btn"), parent).await,
+                ScopeCheck::Inside
+            );
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/w"), parent).await,
+                ScopeCheck::Inside
+            );
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/other"), parent).await,
+                ScopeCheck::Outside
+            );
+            assert_eq!(
+                reaches_window(&scope, &r(":1.9", "/btn"), parent).await,
+                ScopeCheck::Outside
+            );
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/loop"), parent).await,
+                ScopeCheck::Outside
+            );
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/vanished"), parent).await,
+                ScopeCheck::Gone
+            );
+        });
+    }
+}

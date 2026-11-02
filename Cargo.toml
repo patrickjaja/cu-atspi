@@ -1,0 +1,23 @@
+[package]
+name = "cu-atspi"
+version = "0.1.0"
+edition = "2024"
+# File::try_lock (lease lock)
+rust-version = "1.89"
+license = "MIT"
+description = "AT-SPI accessibility element access shared by the claude-desktop-extra Computer Use bridges"
+repository = "https://github.com/patrickjaja/cu-atspi"
+publish = false
+
+[dependencies]
+# Role/State tables only (the crate atspi 0.29 re-exports). No proxies and no
+# atspi-connection: atspi-connection's default "p2p" feature enumerates every
+# a11y-bus peer on connect and one AppArmor-confined peer aborts it, and the
+# atspi crates force zbus's async-io executor. We connect to the a11y bus
+# ourselves (org.a11y.Bus.GetAddress) and make raw zbus method calls.
+atspi-common = { version = "0.13", default-features = false }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1.52.3", default-features = false, features = ["rt", "time", "macros", "sync"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.149", default-features = false, features = ["std"] }
+serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }

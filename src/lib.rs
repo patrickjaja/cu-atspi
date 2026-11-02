@@ -1,0 +1,233 @@
+//! `cu-atspi`: AT-SPI accessibility elements for the claude-desktop-extra
+//! Computer Use bridges (`ax-enable`, `ax-restore`, `ax-find`, `ax-action`,
+//! and the `atspi` key of `doctor`).
+//!
+//! The async API needs a tokio runtime (any flavor). Bridges without tokio
+//! use [`blocking`], which runs each call on its own thread with a
+//! current-thread runtime, so it is safe to call from anywhere.
+//!
+//! Results serialize to the JSON the bridges print. Missing pieces are
+//! [`Outcome::Unavailable`] (`{"unavailable": "<reason>", "hint": "..."}`,
+//! exit 0); only unexpected runtime failures are `Err` (exit 1).
+
+mod bus;
+mod edit;
+pub mod frame;
+pub mod guard;
+mod lease;
+mod ops;
+pub mod roles;
+mod scope;
+mod types;
+pub mod walk;
+pub mod window;
+
+pub use ops::{action, doctor, enable, find, restore};
+pub use types::*;
+
+/// Synchronous wrappers for bridges without a tokio runtime.
+pub mod blocking {
+    use crate::types::*;
+
+    fn run<T, F>(make: impl FnOnce() -> F + Send) -> Result<T>
+    where
+        F: std::future::Future<Output = T>,
+        T: Send,
+    {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| Error(format!("tokio runtime: {e}")))?;
+                    Ok(rt.block_on(make()))
+                })
+                .join()
+                .map_err(|_| Error("accessibility worker thread panicked".into()))?
+        })
+    }
+
+    /// Never fails: a runtime or thread failure is reported in `error`.
+    pub fn doctor() -> AtspiDoctor {
+        run(crate::doctor).unwrap_or_else(|e| AtspiDoctor {
+            error: Some(e.0),
+            ..Default::default()
+        })
+    }
+
+    pub fn enable(holder_pid: u32) -> Result<Outcome<EnableResult>> {
+        run(move || crate::enable(holder_pid))?
+    }
+
+    pub fn restore(holder_pid: u32) -> Result<Outcome<RestoreResult>> {
+        run(move || crate::restore(holder_pid))?
+    }
+
+    pub fn find(req: &FindRequest) -> Result<Outcome<FindResult>> {
+        run(|| crate::find(req))?
+    }
+
+    pub fn action(
+        element_ref: &str,
+        action: &Action,
+        scope: &str,
+    ) -> Result<Outcome<ActionResult>> {
+        run(|| crate::action(element_ref, action, scope))?
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unavailable_shape() {
+        let o: Outcome<FindResult> = Outcome::unavailable(Reason::NoAtspiBus, "h");
+        assert_eq!(
+            serde_json::to_value(&o).unwrap(),
+            json!({"unavailable": "no_atspi_bus", "hint": "h"})
+        );
+        let o: Outcome<FindResult> = Outcome::Unavailable(
+            Unavailable::new(Reason::AmbiguousWindow, "h").with_candidates(vec!["A".into()]),
+        );
+        assert_eq!(
+            serde_json::to_value(&o).unwrap(),
+            json!({"unavailable": "ambiguous_window", "hint": "h", "candidates": ["A"]})
+        );
+        for (r, s) in [
+            (Reason::NoTreeExposed, "no_tree_exposed"),
+            (Reason::StaleElement, "stale_element"),
+            (Reason::ScreenReaderActive, "screen_reader_active"),
+            (Reason::AppNotFound, "app_not_found"),
+            (Reason::NoAction, "no_action"),
+            (Reason::NotEditable, "not_editable"),
+            (Reason::OutOfScope, "out_of_scope"),
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), json!(s));
+            assert_eq!(r.as_str(), s);
+        }
+    }
+
+    #[test]
+    fn find_result_shape() {
+        let r = FindResult {
+            app: AppInfo {
+                name: "mousepad".into(),
+                pid: Some(4242),
+                toolkit: Some("GTK".into()),
+            },
+            matched_by: MatchedBy::Pid,
+            scope: "v1|:1.42|/org/a11y/atspi/accessible/1|4242".into(),
+            window: WindowInfo {
+                id: Some("0x3a00007".into()),
+                title: "Untitled 1 - Mousepad".into(),
+                element_ref: ":1.42/org/a11y/atspi/accessible/1".into(),
+                rect_screen: Some(Rect::new(100, 50, 800, 600)),
+                output: None,
+                frame_class: FrameClass::X11Global,
+            },
+            coords: Coords::Screen,
+            elements: vec![Element {
+                index: 7,
+                element_ref: ":1.42/org/a11y/atspi/accessible/17".into(),
+                role: "push button".into(),
+                ax_role: "AXButton".into(),
+                name: "Save".into(),
+                description: String::new(),
+                states: vec![],
+                actions: vec!["click".into()],
+                value: None,
+                value_redacted: false,
+                rect_window: Some(Rect::new(10, 40, 80, 30)),
+                rect_screen: Some(Rect::new(110, 90, 80, 30)),
+            }],
+            truncated: false,
+            truncated_reason: None,
+            total_seen: 120,
+        };
+        let v = serde_json::to_value(Outcome::Ok(r)).unwrap();
+        assert_eq!(v["coords"], "screen");
+        assert_eq!(v["matched_by"], "pid");
+        assert_eq!(v["scope"], "v1|:1.42|/org/a11y/atspi/accessible/1|4242");
+        assert_eq!(v["window"]["frame_class"], "x11_global");
+        assert_eq!(v["window"]["ref"], ":1.42/org/a11y/atspi/accessible/1");
+        assert!(v["window"].get("output").is_none());
+        assert!(v.get("truncated_reason").is_none());
+        let e = &v["elements"][0];
+        assert_eq!(e["ref"], ":1.42/org/a11y/atspi/accessible/17");
+        assert_eq!(e["ax_role"], "AXButton");
+        assert!(e.get("value").is_none());
+        assert!(e.get("value_redacted").is_none());
+        assert!(e.get("states").is_none());
+        assert_eq!(
+            serde_json::to_value(TruncatedReason::Deadline).unwrap(),
+            "deadline"
+        );
+        assert_eq!(
+            serde_json::to_value(Coords::WindowOnly).unwrap(),
+            "window_only"
+        );
+    }
+
+    #[test]
+    fn doctor_enable_shapes() {
+        let d = AtspiDoctor {
+            bus: true,
+            is_enabled: false,
+            screen_reader: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&d).unwrap(),
+            json!({"bus": true, "is_enabled": false, "screen_reader": false})
+        );
+        let e = EnableResult {
+            previous: false,
+            changed: true,
+            screen_reader: false,
+            reason: None,
+            holders: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(Outcome::Ok(e)).unwrap(),
+            json!({"previous": false, "changed": true, "screen_reader": false, "holders": 1})
+        );
+        let a = ActionResult {
+            ok: None,
+            action: "click".into(),
+            method: "dispatched".into(),
+            error: None,
+            post: None,
+        };
+        assert_eq!(
+            serde_json::to_value(a).unwrap(),
+            json!({"ok": null, "action": "click", "method": "dispatched"})
+        );
+    }
+
+    #[test]
+    fn requests_deserialize_with_defaults() {
+        let r: FindRequest =
+            serde_json::from_value(json!({"window": {"pid": 7, "x11": true}, "role": "AXButton"}))
+                .unwrap();
+        assert_eq!(r.window.pid, Some(7));
+        assert!(r.window.x11);
+        assert!(!r.all);
+        assert_eq!(r.max_nodes, None);
+    }
+
+    #[test]
+    fn blocking_works_inside_a_runtime() {
+        // Must not panic with "Cannot start a runtime from within a runtime".
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let r = blocking::action("not a ref", &Action::Focus, "v1|:1.1|/a|-");
+            assert!(r.is_err());
+        });
+    }
+}

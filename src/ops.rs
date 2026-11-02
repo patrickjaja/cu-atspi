@@ -1,0 +1,1383 @@
+//! The five operations: doctor, enable, restore, find, action.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use atspi_common::Role;
+use futures_util::StreamExt;
+use futures_util::stream;
+use tokio::time::Instant;
+use zbus::Connection;
+
+use crate::bus::{
+    self, A11y, ACCESSIBLE, ACTION, APPLICATION, Ax, COMPONENT, CallError, EDITABLE_TEXT, ObjRef,
+    REGISTRY, ROOT_PATH, TEXT, VALUE, WireRef,
+};
+use crate::edit::{EditOps, set_text_with};
+use crate::frame::{FrameMapping, classify_frame};
+use crate::lease::{self, LeaseError, LeaseStore, StatusOps};
+use crate::roles::{States, ax_role, role_from_u32, role_name, state};
+use crate::scope::{Scope, ScopeCheck, reaches_window, same_bus};
+use crate::types::*;
+use crate::walk::{
+    self, Budget, NodeFacts, SKELETON_HINT, Taint, ValuePolicy, child_taint, clamp_limits,
+    matches_filter, name_in, value_policy_in,
+};
+use crate::window::{
+    WindowCandidate, WindowChoice, app_name_matches, app_needles, choose_window, is_window_role,
+};
+
+/// Futures created at once; the bus semaphore ([`bus::MAX_IN_FLIGHT`]) bounds real calls.
+const CONCURRENCY: usize = 16;
+const MAX_APPS: usize = 256;
+const MAX_APP_CHILDREN: usize = 32;
+const MAX_ACTION_NAMES: i32 = 16;
+const DETAIL_GRACE: Duration = Duration::from_secs(2);
+/// Whole-operation deadlines (connect + lookup + walk + details).
+const FIND_DEADLINE: Duration = Duration::from_secs(10);
+const ACTION_DEADLINE: Duration = Duration::from_secs(8);
+const DOCTOR_DEADLINE: Duration = Duration::from_secs(5);
+const STATUS_DEADLINE: Duration = Duration::from_secs(8);
+/// Toolkits (Qt, Chromium) register on the bus asynchronously after IsEnabled flips.
+const ENABLE_SETTLE: Duration = Duration::from_millis(250);
+
+fn err(msg: impl Into<String>) -> Error {
+    Error(msg.into())
+}
+
+async fn deadline<T>(
+    limit: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(err(format!("{what} timed out after {}s", limit.as_secs()))))
+}
+
+// ---------------------------------------------------------------- IsEnabled status
+
+struct SessionStatus<'a> {
+    session: &'a Connection,
+}
+
+impl StatusOps for SessionStatus<'_> {
+    async fn read(&self) -> std::result::Result<bool, CallError> {
+        bus::read_is_enabled(self.session).await
+    }
+    async fn write(&self, value: bool) -> std::result::Result<(), CallError> {
+        bus::write_is_enabled(self.session, value).await
+    }
+    async fn screen_reader(&self) -> bool {
+        bus::screen_reader_signals(Some(self.session), true)
+            .await
+            .active()
+    }
+}
+
+fn lease_error<T>(e: LeaseError) -> Result<Outcome<T>> {
+    match e {
+        LeaseError::Bus(CallError::Gone(m)) => Ok(Outcome::unavailable(
+            Reason::NoAtspiBus,
+            format!("{} ({m})", bus::NO_BUS_HINT),
+        )),
+        LeaseError::Bus(e) => Err(err(format!("IsEnabled: {}", e.message()))),
+        LeaseError::Other(m) => Err(err(m)),
+    }
+}
+
+fn store() -> Result<LeaseStore> {
+    LeaseStore::default_store()
+        .ok_or_else(|| err("no state directory (XDG_STATE_HOME or HOME) for the IsEnabled lease"))
+}
+
+// ---------------------------------------------------------------- doctor
+
+/// `doctor.atspi`. Never activates the a11y bus. When a lease file exists and
+/// none of its holders is alive any more (crash), restores IsEnabled.
+pub async fn doctor() -> AtspiDoctor {
+    let fut = async {
+        let mut out = AtspiDoctor::default();
+        let session = match bus::session().await {
+            Ok(s) => s,
+            Err(e) => {
+                out.screen_reader = bus::screen_reader_process().is_some();
+                out.error = Some(e);
+                return out;
+            }
+        };
+        let running = match bus::a11y_bus_presence(&session).await {
+            Ok((running, can_activate)) => {
+                out.bus = can_activate;
+                running
+            }
+            Err(e) => {
+                out.error = Some(format!("org.a11y.Bus lookup: {}", e.message()));
+                false
+            }
+        };
+        if let Some(store) = LeaseStore::default_store().filter(|s| s.exists()) {
+            match lease::live_holders(&store, lease::holder_alive) {
+                Some(0) if running => {
+                    let st = SessionStatus { session: &session };
+                    match lease::lease_release(&store, None, &st, lease::holder_alive).await {
+                        Ok(r) => {
+                            out.restored_stale_lease = r.restored;
+                            out.lease_holders = Some(0);
+                        }
+                        Err(e) => out.error = Some(format!("lease sweep: {e:?}")),
+                    }
+                }
+                n => out.lease_holders = n,
+            }
+        }
+        if running {
+            match bus::read_is_enabled(&session).await {
+                Ok(v) => out.is_enabled = v,
+                Err(e) => out.error = Some(format!("IsEnabled: {}", e.message())),
+            }
+        }
+        out.screen_reader = bus::screen_reader_signals(Some(&session), running)
+            .await
+            .active();
+        out
+    };
+    tokio::time::timeout(DOCTOR_DEADLINE, fut)
+        .await
+        .unwrap_or_else(|_| AtspiDoctor {
+            error: Some("accessibility probe timed out".into()),
+            ..Default::default()
+        })
+}
+
+// ---------------------------------------------------------------- enable / restore
+
+async fn session_with_bus() -> std::result::Result<(Connection, bool), Unavailable> {
+    let session = bus::session()
+        .await
+        .map_err(|e| Unavailable::new(Reason::NoAtspiBus, format!("{} ({e})", bus::NO_BUS_HINT)))?;
+    match bus::a11y_bus_presence(&session).await {
+        Ok((running, true)) => Ok((session, running)),
+        Ok((_, false)) => Err(Unavailable::new(Reason::NoAtspiBus, bus::NO_BUS_HINT)),
+        Err(e) => Err(Unavailable::new(
+            Reason::NoAtspiBus,
+            format!("{} ({})", bus::NO_BUS_HINT, e.message()),
+        )),
+    }
+}
+
+/// Join or take the IsEnabled lease for `holder_pid` (a long-lived process,
+/// e.g. the Claude main process, not the bridge itself). Turns IsEnabled on
+/// unless a screen reader is active or it is already on without our lease.
+/// Always pair with [`restore`] for the same holder.
+pub async fn enable(holder_pid: u32) -> Result<Outcome<EnableResult>> {
+    deadline(STATUS_DEADLINE, "ax-enable", async {
+        let holder = lease::holder_for(holder_pid)
+            .ok_or_else(|| err(format!("holder pid {holder_pid} is not running")))?;
+        let store = store()?;
+        let (session, _) = match session_with_bus().await {
+            Ok(v) => v,
+            Err(u) => return Ok(Outcome::Unavailable(u)),
+        };
+        let st = SessionStatus { session: &session };
+        match lease::lease_enable(&store, holder, &st, lease::holder_alive).await {
+            Ok(r) => {
+                if r.changed {
+                    tokio::time::sleep(ENABLE_SETTLE).await;
+                }
+                Ok(Outcome::Ok(r))
+            }
+            Err(e) => lease_error(e),
+        }
+    })
+    .await
+}
+
+/// Leave the lease for `holder_pid`. IsEnabled goes back to false only when
+/// no live holder is left, it is still the `true` we set, and no screen
+/// reader runs.
+pub async fn restore(holder_pid: u32) -> Result<Outcome<RestoreResult>> {
+    deadline(STATUS_DEADLINE, "ax-restore", async {
+        let store = store()?;
+        let (session, running) = match session_with_bus().await {
+            Ok(v) => v,
+            Err(u) => return Ok(Outcome::Unavailable(u)),
+        };
+        if !store.exists() {
+            // Nothing of ours to undo; do not activate the bus just to report.
+            let is_enabled = running && bus::read_is_enabled(&session).await.unwrap_or(false);
+            return Ok(Outcome::Ok(RestoreResult {
+                restored: false,
+                is_enabled,
+                reason: Some("nothing_to_restore".into()),
+                holders_left: 0,
+            }));
+        }
+        let st = SessionStatus { session: &session };
+        match lease::lease_release(&store, Some(holder_pid), &st, lease::holder_alive).await {
+            Ok(r) => Ok(Outcome::Ok(r)),
+            Err(e) => lease_error(e),
+        }
+    })
+    .await
+}
+
+// ---------------------------------------------------------------- node reads
+
+type R2<T> = std::result::Result<T, CallError>;
+
+#[derive(Debug, Clone, Default)]
+struct Ifaces {
+    action: bool,
+    component: bool,
+    text: bool,
+    editable_text: bool,
+    value: bool,
+}
+
+fn parse_ifaces(names: &[String]) -> Ifaces {
+    let has = |n: &str| names.iter().any(|x| x == n);
+    Ifaces {
+        action: has(ACTION),
+        component: has(COMPONENT),
+        text: has(TEXT),
+        editable_text: has(EDITABLE_TEXT),
+        value: has(VALUE),
+    }
+}
+
+async fn read_role(ax: &Ax, obj: &ObjRef) -> R2<Role> {
+    let raw: u32 = bus::acc_call(ax, obj, ACCESSIBLE, "GetRole", &()).await?;
+    Ok(role_from_u32(raw))
+}
+
+async fn read_states(ax: &Ax, obj: &ObjRef) -> R2<States> {
+    let words: Vec<u32> = bus::acc_call(ax, obj, ACCESSIBLE, "GetState", &()).await?;
+    Ok(States::from_words(&words))
+}
+
+async fn read_name(ax: &Ax, obj: &ObjRef) -> String {
+    bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Name")
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+async fn read_description(ax: &Ax, obj: &ObjRef) -> String {
+    bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Description")
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+async fn read_ifaces(ax: &Ax, obj: &ObjRef) -> Ifaces {
+    bus::acc_call::<_, Vec<String>>(ax, obj, ACCESSIBLE, "GetInterfaces", &())
+        .await
+        .map(|v| parse_ifaces(&v))
+        .unwrap_or_default()
+}
+
+async fn read_extents(ax: &Ax, obj: &ObjRef) -> Option<Rect> {
+    // CoordType 0 = SCREEN.
+    let (x, y, width, height): (i32, i32, i32, i32) =
+        bus::acc_call(ax, obj, COMPONENT, "GetExtents", &(0u32,))
+            .await
+            .ok()?;
+    Some(Rect::new(x, y, width, height)).filter(Rect::usable)
+}
+
+async fn read_n_actions(ax: &Ax, obj: &ObjRef) -> i32 {
+    bus::acc_prop::<i32>(ax, obj, ACTION, "NActions")
+        .await
+        .unwrap_or(0)
+        .max(0)
+}
+
+async fn read_action_names(ax: &Ax, obj: &ObjRef, n: i32) -> Vec<String> {
+    let names = (0..n.min(MAX_ACTION_NAMES)).map(|i| async move {
+        bus::acc_call::<_, String>(ax, obj, ACTION, "GetName", &(i,))
+            .await
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    });
+    futures_util::future::join_all(names).await
+}
+
+/// Children of `obj`, at most `limit`. Returns (children, dropped_any).
+async fn read_children(
+    ax: &Ax,
+    obj: &ObjRef,
+    child_count: i32,
+    limit: usize,
+) -> (Vec<ObjRef>, bool) {
+    let count = usize::try_from(child_count).unwrap_or(0);
+    if count == 0 || limit == 0 {
+        return (Vec::new(), count > 0);
+    }
+    if count <= limit
+        && let Ok(list) =
+            bus::acc_call::<_, Vec<WireRef>>(ax, obj, ACCESSIBLE, "GetChildren", &()).await
+    {
+        let dropped = list.len() > limit;
+        let refs = list
+            .into_iter()
+            .take(limit)
+            .map(ObjRef::from_wire)
+            .filter(|r| !r.is_null())
+            .collect();
+        return (refs, dropped);
+    }
+    // Large container (or GetChildren failed): indexed reads, bounded.
+    let take = count.min(limit);
+    let refs: Vec<ObjRef> = stream::iter(0..take)
+        .map(|i| async move {
+            let i = i32::try_from(i).unwrap_or(i32::MAX);
+            bus::acc_call::<_, WireRef>(ax, obj, ACCESSIBLE, "GetChildAtIndex", &(i,))
+                .await
+                .ok()
+                .map(ObjRef::from_wire)
+        })
+        .buffered(CONCURRENCY)
+        .filter_map(|r| async move { r.filter(|r| !r.is_null()) })
+        .collect()
+        .await;
+    (refs, count > limit)
+}
+
+struct NodeRead {
+    facts: NodeFacts,
+    ifaces: Ifaces,
+    child_count: i32,
+    description_read: bool,
+}
+
+async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead> {
+    let (role, states, name, ifaces, child_count) = tokio::join!(
+        read_role(ax, obj),
+        read_states(ax, obj),
+        read_name(ax, obj),
+        read_ifaces(ax, obj),
+        bus::acc_prop::<i32>(ax, obj, ACCESSIBLE, "ChildCount"),
+    );
+    let states = states?;
+    let role = role.unwrap_or(Role::Unknown);
+    let (n_actions, description) = tokio::join!(
+        async {
+            if ifaces.action {
+                read_n_actions(ax, obj).await
+            } else {
+                0
+            }
+        },
+        async {
+            if want_description {
+                read_description(ax, obj).await
+            } else {
+                String::new()
+            }
+        }
+    );
+    Ok(NodeRead {
+        facts: NodeFacts {
+            role: Some(role),
+            name,
+            description,
+            states,
+            n_actions,
+            editable_text_iface: ifaces.editable_text,
+            text_iface: ifaces.text,
+            value_iface: ifaces.value,
+        },
+        ifaces,
+        child_count: child_count.unwrap_or(0).max(0),
+        description_read: want_description,
+    })
+}
+
+/// Value preview under the (inherited) redaction policy: (value, redacted).
+async fn read_value(
+    ax: &Ax,
+    obj: &ObjRef,
+    facts: &NodeFacts,
+    taint: Taint,
+) -> (Option<String>, bool) {
+    match value_policy_in(facts, taint) {
+        ValuePolicy::Skip => (None, false),
+        ValuePolicy::Redacted => (None, true),
+        ValuePolicy::Read => {
+            if walk::reads_text(facts) {
+                let count: i32 = bus::acc_prop(ax, obj, TEXT, "CharacterCount")
+                    .await
+                    .unwrap_or(0);
+                if count > 0 {
+                    let end = count.min(walk::VALUE_PREVIEW_CHARS as i32 + 1);
+                    if let Ok(text) =
+                        bus::acc_call::<_, String>(ax, obj, TEXT, "GetText", &(0i32, end)).await
+                    {
+                        let mut v = walk::preview(&text);
+                        if let Some(v) = v.as_mut()
+                            && count > end
+                            && !v.ends_with("...")
+                        {
+                            v.push_str("...");
+                        }
+                        if v.is_some() {
+                            return (v, false);
+                        }
+                    }
+                }
+            }
+            if facts.value_iface
+                && let Ok(v) = bus::acc_prop::<f64>(ax, obj, VALUE, "CurrentValue").await
+            {
+                return (Some(walk::format_number(v)), false);
+            }
+            (None, false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- app + window lookup
+
+struct AppRoot {
+    obj: ObjRef,
+    name: String,
+    pid: Option<u32>,
+}
+
+struct Located {
+    app: AppRoot,
+    matched_by: MatchedBy,
+    window: ObjRef,
+    title: String,
+    extents: Option<Rect>,
+}
+
+async fn list_roots(ax: &Ax) -> Result<Outcome<Vec<ObjRef>>> {
+    let registry = ObjRef {
+        bus: REGISTRY.into(),
+        path: ROOT_PATH.into(),
+    };
+    match bus::acc_call::<_, Vec<WireRef>>(ax, &registry, ACCESSIBLE, "GetChildren", &()).await {
+        Ok(r) => Ok(Outcome::Ok(
+            r.into_iter()
+                .map(ObjRef::from_wire)
+                .filter(|r| !r.is_null())
+                .take(MAX_APPS)
+                .collect(),
+        )),
+        // The bus runs but the registry daemon (at-spi2-registryd) does not.
+        Err(CallError::Gone(m)) => Ok(Outcome::unavailable(
+            Reason::NoAtspiBus,
+            format!("{} (AT-SPI registry: {m})", bus::NO_BUS_HINT),
+        )),
+        Err(e) => Err(err(format!("AT-SPI registry: {}", e.message()))),
+    }
+}
+
+/// Apps whose pid equals the hint's pid, when any.
+fn split_by_pid(apps: Vec<AppRoot>, pid: Option<u32>) -> (Vec<AppRoot>, Vec<AppRoot>) {
+    match pid {
+        Some(pid) => apps.into_iter().partition(|a| a.pid == Some(pid)),
+        None => (Vec::new(), apps),
+    }
+}
+
+/// Name match against the hint's app id, then WM_CLASS. Never "every app".
+fn match_by_name(apps: Vec<AppRoot>, hint: &WindowHint) -> (Vec<AppRoot>, MatchedBy) {
+    let by_app_id = app_needles(&WindowHint {
+        app_id: hint.app_id.clone(),
+        ..Default::default()
+    });
+    let all = app_needles(hint);
+    if all.is_empty() {
+        return (Vec::new(), MatchedBy::Name);
+    }
+    let matched: Vec<AppRoot> = apps
+        .into_iter()
+        .filter(|a| app_name_matches(&a.name, &all))
+        .collect();
+    let via_app_id = !by_app_id.is_empty()
+        && matched
+            .iter()
+            .all(|a| app_name_matches(&a.name, &by_app_id));
+    let how = if via_app_id {
+        MatchedBy::AppId
+    } else {
+        MatchedBy::Name
+    };
+    (matched, how)
+}
+
+/// Pids first (cheap, decisive); names only for the apps still in question.
+async fn select_apps(ax: &Ax, roots: Vec<ObjRef>, hint: &WindowHint) -> (Vec<AppRoot>, MatchedBy) {
+    let with_pid: Vec<AppRoot> = stream::iter(roots)
+        .map(|obj| async move {
+            let pid = bus::peer_pid(ax, &obj.bus).await;
+            AppRoot {
+                obj,
+                name: String::new(),
+                pid,
+            }
+        })
+        .buffered(CONCURRENCY)
+        .collect()
+        .await;
+    let (by_pid, rest) = split_by_pid(with_pid, hint.pid);
+    let need_names = if by_pid.is_empty() { rest } else { by_pid };
+    let named: Vec<AppRoot> = stream::iter(need_names)
+        .map(|mut app| async move {
+            app.name = read_name(ax, &app.obj).await;
+            app
+        })
+        .buffered(CONCURRENCY)
+        .collect()
+        .await;
+    if hint.pid.is_some() && named.iter().any(|a| a.pid == hint.pid) {
+        return (named, MatchedBy::Pid);
+    }
+    match_by_name(named, hint)
+}
+
+struct WindowRow {
+    app_idx: usize,
+    obj: ObjRef,
+    cand: WindowCandidate,
+}
+
+async fn app_windows(
+    ax: &Ax,
+    app_idx: usize,
+    app: &AppRoot,
+    want_extents: bool,
+) -> (Vec<WindowRow>, usize) {
+    let count: i32 = bus::acc_prop(ax, &app.obj, ACCESSIBLE, "ChildCount")
+        .await
+        .unwrap_or(0);
+    let (children, _) = read_children(ax, &app.obj, count, MAX_APP_CHILDREN).await;
+    let n_children = children.len();
+    let rows: Vec<(WindowRow, Role)> = stream::iter(children)
+        .map(|obj| async move {
+            let (role, states, title, extents) = tokio::join!(
+                read_role(ax, &obj),
+                read_states(ax, &obj),
+                read_name(ax, &obj),
+                async {
+                    if want_extents {
+                        read_extents(ax, &obj).await
+                    } else {
+                        None
+                    }
+                }
+            );
+            let states = states.unwrap_or_default();
+            (
+                WindowRow {
+                    app_idx,
+                    obj,
+                    cand: WindowCandidate {
+                        title,
+                        showing: states.has(state::SHOWING),
+                        extents,
+                    },
+                },
+                role.unwrap_or(Role::Unknown),
+            )
+        })
+        .buffered(CONCURRENCY)
+        .collect()
+        .await;
+    let windows: Vec<WindowRow> = if rows.iter().any(|(_, role)| is_window_role(*role)) {
+        rows.into_iter()
+            .filter(|(_, role)| is_window_role(*role))
+            .map(|(row, _)| row)
+            .collect()
+    } else {
+        // Toolkits that use another role for toplevels: every child is a candidate.
+        rows.into_iter().map(|(row, _)| row).collect()
+    };
+    (windows, n_children)
+}
+
+async fn not_found_hint(a11y: &A11y) -> String {
+    let mut hint = String::from(
+        "No accessible application matched this window. Chromium/Electron apps register \
+         only when started with --force-renderer-accessibility.",
+    );
+    if let Ok(false) = bus::read_is_enabled(&a11y.session).await {
+        hint.push_str(
+            " Desktop accessibility is off (IsEnabled=false): Qt and Chromium apps \
+             register only after ax-enable.",
+        );
+    } else {
+        hint.push_str(" Apps started before accessibility was enabled may need a restart.");
+    }
+    hint
+}
+
+async fn locate(a11y: &A11y, hint: &WindowHint) -> Result<Outcome<Located>> {
+    let ax = &a11y.conn;
+    let roots = match list_roots(ax).await? {
+        Outcome::Ok(r) => r,
+        Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
+    };
+    let (apps, matched_by) = select_apps(ax, roots, hint).await;
+    if apps.is_empty() {
+        return Ok(Outcome::unavailable(
+            Reason::AppNotFound,
+            not_found_hint(a11y).await,
+        ));
+    }
+    let want_extents = hint.rect_screen_logical.is_some() || hint.x11;
+    let per_app: Vec<(Vec<WindowRow>, usize)> = stream::iter(apps.iter().enumerate())
+        .map(|(i, app)| app_windows(ax, i, app, want_extents))
+        .buffered(CONCURRENCY)
+        .collect()
+        .await;
+    let total_children: usize = per_app.iter().map(|(_, n)| *n).sum();
+    let rows: Vec<WindowRow> = per_app.into_iter().flat_map(|(rows, _)| rows).collect();
+    if rows.is_empty() {
+        if total_children == 0 {
+            return Ok(Outcome::unavailable(Reason::NoTreeExposed, SKELETON_HINT));
+        }
+        return Ok(Outcome::unavailable(
+            Reason::AppNotFound,
+            not_found_hint(a11y).await,
+        ));
+    }
+    let cands: Vec<WindowCandidate> = rows.iter().map(|r| r.cand.clone()).collect();
+    // On X11 the bridge rect is global like AT-SPI SCREEN coords, so it can break ties.
+    let tie_rect = if hint.x11 {
+        hint.rect_screen_logical
+    } else {
+        None
+    };
+    match choose_window(
+        &cands,
+        hint.title.as_deref(),
+        tie_rect,
+        matched_by == MatchedBy::Pid,
+    ) {
+        WindowChoice::One(i) => {
+            let row = rows.into_iter().nth(i).ok_or_else(|| err("window index"))?;
+            let app = apps
+                .into_iter()
+                .nth(row.app_idx)
+                .ok_or_else(|| err("app index"))?;
+            let extents = match row.cand.extents {
+                Some(e) => Some(e),
+                None => read_extents(ax, &row.obj).await,
+            };
+            Ok(Outcome::Ok(Located {
+                app,
+                matched_by,
+                window: row.obj,
+                title: row.cand.title,
+                extents,
+            }))
+        }
+        WindowChoice::Ambiguous(titles) => Ok(Outcome::Unavailable(
+            Unavailable::new(
+                Reason::AmbiguousWindow,
+                "Several windows of this app match; pass a window whose title is unique.",
+            )
+            .with_candidates(titles),
+        )),
+        WindowChoice::None => Ok(Outcome::unavailable(
+            Reason::AppNotFound,
+            "The app is accessible, but none of its windows matches this window's title.",
+        )),
+    }
+}
+
+async fn toolkit_name(ax: &Ax, app: &ObjRef) -> Option<String> {
+    bus::acc_prop::<String>(ax, app, APPLICATION, "ToolkitName")
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// ---------------------------------------------------------------- find
+
+struct Hit {
+    index: u32,
+    obj: ObjRef,
+    read: NodeRead,
+    taint: Taint,
+    clip: Option<Rect>,
+}
+
+struct WalkOutput {
+    hits: Vec<Hit>,
+    below_root: Vec<Role>,
+    budget: Budget,
+}
+
+struct QItem {
+    obj: ObjRef,
+    depth: u32,
+    taint: Taint,
+    /// Visible area from the nearest scrolling ancestors (SCREEN extents).
+    clip: Option<Rect>,
+}
+
+async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instant) -> WalkOutput {
+    let (max_nodes, max_depth) = clamp_limits(req.max_nodes, req.max_depth);
+    let mut budget = Budget::new(max_nodes, max_depth);
+    let want_description = req
+        .title_contains
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let mut queue: VecDeque<QItem> = VecDeque::from([QItem {
+        obj: root.clone(),
+        depth: 0,
+        taint: Taint::None,
+        clip: None,
+    }]);
+    let mut next_index: u32 = 0;
+    let mut hits = Vec::new();
+    let mut below_root = Vec::new();
+
+    while !queue.is_empty() {
+        if Instant::now() >= deadline {
+            budget.deadline();
+            break;
+        }
+        let mut batch = Vec::new();
+        while batch.len() < CONCURRENCY {
+            let Some(item) = queue.pop_front() else { break };
+            if !budget.admit_node() {
+                queue.clear();
+                break;
+            }
+            batch.push((item, next_index));
+            next_index += 1;
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let reads = futures_util::future::join_all(
+            batch
+                .iter()
+                .map(|(item, _)| read_node(ax, &item.obj, want_description)),
+        );
+        let Ok(reads) = tokio::time::timeout_at(deadline, reads).await else {
+            budget.deadline();
+            break;
+        };
+        let mut expand = Vec::new();
+        for ((item, index), read) in batch.into_iter().zip(reads) {
+            let Ok(read) = read else { continue };
+            let is_root = item.depth == 0;
+            let showing = read.facts.states.has(state::SHOWING);
+            if !is_root {
+                below_root.push(read.facts.role());
+            }
+            let visible = req.include_hidden || showing;
+            let taint_below = child_taint(item.taint, &read.facts);
+            if (is_root || visible) && budget.admit_children(item.depth, read.child_count) {
+                let clips = walk::is_clip_role(read.facts.role()) && read.ifaces.component;
+                expand.push((
+                    item.obj.clone(),
+                    item.depth,
+                    read.child_count,
+                    taint_below,
+                    item.clip,
+                    clips,
+                ));
+            }
+            if !is_root
+                && visible
+                && matches_filter(
+                    &read.facts,
+                    req.role.as_deref(),
+                    req.title_contains.as_deref(),
+                    req.all,
+                    item.taint,
+                )
+            {
+                hits.push(Hit {
+                    index,
+                    obj: item.obj,
+                    read,
+                    taint: item.taint,
+                    clip: item.clip,
+                });
+            }
+        }
+        let limit = budget.remaining().saturating_sub(queue.len());
+        let child_reads = futures_util::future::join_all(expand.iter().map(
+            |(obj, _, count, _, clip, clips)| async move {
+                let own = if *clips {
+                    read_extents(ax, obj).await
+                } else {
+                    None
+                };
+                (
+                    read_children(ax, obj, *count, limit).await,
+                    walk::child_clip(*clip, own),
+                )
+            },
+        ));
+        let Ok(child_reads) = tokio::time::timeout_at(deadline, child_reads).await else {
+            budget.deadline();
+            break;
+        };
+        for ((_, depth, _, taint, _, _), ((children, dropped), clip)) in
+            expand.iter().zip(child_reads)
+        {
+            if dropped {
+                budget.dropped_children();
+            }
+            for child in children {
+                queue.push_back(QItem {
+                    obj: child,
+                    depth: depth + 1,
+                    taint: *taint,
+                    clip,
+                });
+            }
+        }
+    }
+    WalkOutput {
+        hits,
+        below_root,
+        budget,
+    }
+}
+
+fn element_base(hit: &Hit) -> Element {
+    let role = hit.read.facts.role();
+    Element {
+        index: hit.index,
+        element_ref: hit.obj.id(),
+        role: role_name(role).to_string(),
+        ax_role: ax_role(role).to_string(),
+        name: name_in(&hit.read.facts.name, hit.taint),
+        description: String::new(),
+        states: hit.read.facts.states.labels(),
+        actions: Vec::new(),
+        value: None,
+        value_redacted: value_policy_in(&hit.read.facts, hit.taint) == ValuePolicy::Redacted,
+        rect_window: None,
+        rect_screen: None,
+    }
+}
+
+async fn element_details(ax: &Ax, hit: Hit, frame: Option<Rect>, mapping: FrameMapping) -> Element {
+    let mut el = element_base(&hit);
+    let Hit {
+        obj, read, taint, ..
+    } = hit;
+    let description = async {
+        if read.description_read {
+            read.facts.description.clone()
+        } else {
+            read_description(ax, &obj).await
+        }
+    };
+    let actions = async {
+        if read.facts.n_actions > 0 {
+            read_action_names(ax, &obj, read.facts.n_actions).await
+        } else {
+            Vec::new()
+        }
+    };
+    let extents = async {
+        if read.ifaces.component {
+            read_extents(ax, &obj).await
+        } else {
+            None
+        }
+    };
+    let (description, actions, extents, (value, value_redacted)) = tokio::join!(
+        description,
+        actions,
+        extents,
+        read_value(ax, &obj, &read.facts, taint)
+    );
+    el.description = name_in(&description, taint);
+    el.actions = actions.into_iter().filter(|a| !a.is_empty()).collect();
+    el.value = value;
+    el.value_redacted = value_redacted;
+    el.rect_window = match (extents, frame) {
+        (Some(e), Some(f)) => Some(e.translated(-f.x, -f.y)),
+        _ => None,
+    };
+    el.rect_screen = extents.and_then(|e| mapping.to_screen(e));
+    el
+}
+
+/// Find elements in the window the hint describes.
+pub async fn find(req: &FindRequest) -> Result<Outcome<FindResult>> {
+    let end = Instant::now() + FIND_DEADLINE;
+    deadline(FIND_DEADLINE, "ax-find", find_inner(req, end)).await
+}
+
+async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResult>> {
+    let a11y = match bus::connect_a11y().await {
+        Outcome::Ok(a) => a,
+        Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
+    };
+    let ax = &a11y.conn;
+    let located = match locate(&a11y, &req.window).await? {
+        Outcome::Ok(l) => l,
+        Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
+    };
+    let mapping = match located.extents {
+        Some(frame) => classify_frame(
+            frame,
+            req.window.rect_screen_logical,
+            req.window.client_rect_screen_logical,
+            req.window.x11,
+        ),
+        None if req.window.x11 => classify_frame(
+            Rect::default(),
+            req.window.rect_screen_logical,
+            req.window.client_rect_screen_logical,
+            true,
+        ),
+        None => FrameMapping::UNKNOWN,
+    };
+    // Leave room for the detail reads inside the operation deadline.
+    let walk_end = (Instant::now() + walk::WALK_DEADLINE).min(end - DETAIL_GRACE);
+    let (walked, toolkit) = tokio::join!(
+        walk_window(ax, &located.window, req, walk_end),
+        toolkit_name(ax, &located.app.obj)
+    );
+    if !walked.budget.truncated() && walk::is_skeleton(&walked.below_root) {
+        return Ok(Outcome::unavailable(Reason::NoTreeExposed, SKELETON_HINT));
+    }
+    let detail_end = end - Duration::from_millis(200);
+    let frame = located.extents;
+    let include_hidden = req.include_hidden;
+    let mut elements: Vec<Element> = stream::iter(walked.hits)
+        .map(|hit| async move {
+            let fallback = element_base(&hit);
+            let clip = hit.clip;
+            let el = tokio::time::timeout_at(detail_end, element_details(ax, hit, frame, mapping))
+                .await
+                .unwrap_or(fallback);
+            // Scrolled-out rows still report `showing`: clip them to the
+            // nearest scrolling ancestor, else to the window frame.
+            let extents = match (el.rect_window, frame) {
+                (Some(r), Some(f)) => Some(r.translated(f.x, f.y)),
+                _ => None,
+            };
+            walk::keep_visible(extents, clip, frame, include_hidden).then_some(el)
+        })
+        .buffer_unordered(CONCURRENCY)
+        .filter_map(|e| async move { e })
+        .collect()
+        .await;
+    elements.sort_by_key(|e| e.index);
+
+    let scope = Scope {
+        bus: located.window.bus.clone(),
+        window_path: located.window.path.clone(),
+        pid: located.app.pid,
+    };
+    Ok(Outcome::Ok(FindResult {
+        app: AppInfo {
+            name: located.app.name,
+            pid: located.app.pid,
+            toolkit,
+        },
+        matched_by: located.matched_by,
+        scope: scope.encode(),
+        window: WindowInfo {
+            id: req.window.id.clone(),
+            title: located.title,
+            element_ref: located.window.id(),
+            rect_screen: req.window.rect_screen_logical,
+            output: req.window.output.clone(),
+            frame_class: mapping.class,
+        },
+        coords: if mapping.is_screen() {
+            Coords::Screen
+        } else {
+            Coords::WindowOnly
+        },
+        elements,
+        truncated: walked.budget.truncated(),
+        truncated_reason: walked.budget.reason,
+        total_seen: walked.budget.seen,
+    }))
+}
+
+// ---------------------------------------------------------------- action
+
+/// Qt menu-bar items expose only `ShowMenu`; `open` covers other menu buttons.
+const CLICK_ACTIONS: &[&str] = &[
+    "click", "press", "activate", "jump", "toggle", "showmenu", "open",
+];
+
+/// Index of the first click-like action, by priority of `CLICK_ACTIONS`.
+pub(crate) fn pick_click_action(names: &[String]) -> Option<usize> {
+    let lower: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
+    CLICK_ACTIONS
+        .iter()
+        .find_map(|want| lower.iter().position(|n| n == want))
+}
+
+fn stale(hint: &str) -> Outcome<ActionResult> {
+    Outcome::unavailable(
+        Reason::StaleElement,
+        format!("{hint} Call app_ax_find again to get fresh elements."),
+    )
+}
+
+fn out_of_scope() -> Outcome<ActionResult> {
+    Outcome::unavailable(
+        Reason::OutOfScope,
+        "The element is not inside the window app_ax_find searched. Call app_ax_find again.",
+    )
+}
+
+fn checkable(role: Role, states: &States) -> bool {
+    states.has(state::CHECKABLE)
+        || matches!(
+            role,
+            Role::CheckBox
+                | Role::RadioButton
+                | Role::ToggleButton
+                | Role::CheckMenuItem
+                | Role::RadioMenuItem
+        )
+}
+
+/// Is this element (or an ancestor up to the window) a secret? Then its old
+/// text is never read and its value never returned.
+async fn ancestry_taint(ax: &Ax, obj: &ObjRef, window_path: &str, own: Taint) -> Taint {
+    if own != Taint::None {
+        return own;
+    }
+    let mut cur = obj.clone();
+    for _ in 0..crate::scope::MAX_PARENT_STEPS {
+        if cur.path == window_path {
+            break;
+        }
+        let Ok(parent) = bus::acc_parent(ax, &cur).await else {
+            break;
+        };
+        if parent.is_null() || parent.bus != obj.bus {
+            break;
+        }
+        match read_role(ax, &parent).await {
+            Ok(Role::PasswordText) => return Taint::Secret,
+            Ok(Role::Terminal) => return Taint::Terminal,
+            _ => {}
+        }
+        cur = parent;
+    }
+    Taint::None
+}
+
+async fn post_state(ax: &Ax, obj: &ObjRef, taint: Taint) -> Option<PostState> {
+    let (role, states, name, ifaces) = tokio::join!(
+        read_role(ax, obj),
+        read_states(ax, obj),
+        read_name(ax, obj),
+        read_ifaces(ax, obj)
+    );
+    let states = states.ok()?;
+    let role = role.unwrap_or(Role::Unknown);
+    let facts = NodeFacts {
+        role: Some(role),
+        name,
+        description: String::new(),
+        states,
+        n_actions: 0,
+        editable_text_iface: ifaces.editable_text,
+        text_iface: ifaces.text,
+        value_iface: ifaces.value,
+    };
+    let (value, value_redacted) = read_value(ax, obj, &facts, taint).await;
+    Some(PostState {
+        focused: states.has(state::FOCUSED),
+        checked: checkable(role, &states).then(|| states.has(state::CHECKED)),
+        value,
+        value_redacted,
+    })
+}
+
+struct AxEdit<'a> {
+    ax: &'a Ax,
+    obj: &'a ObjRef,
+}
+
+impl EditOps for AxEdit<'_> {
+    async fn set_contents(&self, text: &str) -> R2<bool> {
+        bus::acc_call(
+            self.ax,
+            self.obj,
+            EDITABLE_TEXT,
+            "SetTextContents",
+            &(text,),
+        )
+        .await
+    }
+    async fn char_count(&self) -> R2<i32> {
+        bus::acc_prop(self.ax, self.obj, TEXT, "CharacterCount").await
+    }
+    async fn get_text(&self, start: i32, end: i32) -> R2<String> {
+        bus::acc_call(self.ax, self.obj, TEXT, "GetText", &(start, end)).await
+    }
+    async fn delete(&self, start: i32, end: i32) -> R2<bool> {
+        bus::acc_call(
+            self.ax,
+            self.obj,
+            EDITABLE_TEXT,
+            "DeleteText",
+            &(start, end),
+        )
+        .await
+    }
+    async fn insert(&self, position: i32, text: &str, length: i32) -> R2<bool> {
+        bus::acc_call(
+            self.ax,
+            self.obj,
+            EDITABLE_TEXT,
+            "InsertText",
+            &(position, text, length),
+        )
+        .await
+    }
+}
+
+/// Act on an element `ref` from [`find`], inside the `scope` string that
+/// the same `find` returned. The ref is re-resolved and checked against the
+/// scope first: same unique bus, same peer pid, and a Parent chain (at most
+/// 64 steps) that reaches the scoped window.
+pub async fn action(
+    element_ref: &str,
+    action: &Action,
+    scope: &str,
+) -> Result<Outcome<ActionResult>> {
+    let obj = ObjRef::parse(element_ref)
+        .filter(|r| !r.is_null())
+        .ok_or_else(|| err(format!("invalid element ref {element_ref:?}")))?;
+    let scope = Scope::parse(scope).ok_or_else(|| err(format!("invalid scope {scope:?}")))?;
+    if !same_bus(&scope, &obj) {
+        return Ok(out_of_scope());
+    }
+    deadline(
+        ACTION_DEADLINE,
+        "ax-action",
+        action_inner(obj, action, scope),
+    )
+    .await
+}
+
+async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outcome<ActionResult>> {
+    let a11y = match bus::connect_a11y().await {
+        Outcome::Ok(a) => a,
+        Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
+    };
+    let ax = &a11y.conn;
+    if bus::peer_pid(ax, &scope.bus).await != scope.pid {
+        return Ok(stale("The app is gone or was restarted."));
+    }
+    let (states, role, ifaces, name, description) = tokio::join!(
+        read_states(ax, &obj),
+        read_role(ax, &obj),
+        read_ifaces(ax, &obj),
+        read_name(ax, &obj),
+        read_description(ax, &obj)
+    );
+    let states = match states {
+        Ok(s) => s,
+        Err(CallError::Gone(_)) => return Ok(stale("The element no longer exists.")),
+        Err(e) => return Err(err(format!("read element state: {}", e.message()))),
+    };
+    if states.has(state::DEFUNCT) {
+        return Ok(stale("The element is defunct."));
+    }
+    match reaches_window(
+        &scope,
+        &obj,
+        |o| async move { bus::acc_parent(ax, &o).await },
+    )
+    .await
+    {
+        ScopeCheck::Inside => {}
+        ScopeCheck::Outside => return Ok(out_of_scope()),
+        ScopeCheck::Gone => return Ok(stale("The element no longer exists.")),
+    }
+    let role = role.unwrap_or(Role::Unknown);
+    // Role (password/terminal) and the secret-label heuristic, like find.
+    let own_taint = child_taint(
+        Taint::None,
+        &NodeFacts {
+            role: Some(role),
+            name,
+            description,
+            states,
+            n_actions: 0,
+            editable_text_iface: ifaces.editable_text,
+            text_iface: ifaces.text,
+            value_iface: ifaces.value,
+        },
+    );
+    let taint = ancestry_taint(ax, &obj, &scope.window_path, own_taint).await;
+
+    let (ok, method, error): (Option<bool>, String, Option<String>) = match action {
+        Action::Click => {
+            if !ifaces.action {
+                return Ok(Outcome::unavailable(
+                    Reason::NoAction,
+                    "The element has no accessibility actions; click it by position instead.",
+                ));
+            }
+            let n = read_n_actions(ax, &obj).await;
+            let names = read_action_names(ax, &obj, n).await;
+            let Some(idx) = pick_click_action(&names) else {
+                return Ok(Outcome::Unavailable(
+                    Unavailable::new(
+                        Reason::NoAction,
+                        "The element has no click-like action; click it by position instead.",
+                    )
+                    .with_candidates(names.into_iter().filter(|n| !n.is_empty()).collect()),
+                ));
+            };
+            let i = i32::try_from(idx).unwrap_or(0);
+            match bus::acc_call::<_, bool>(ax, &obj, ACTION, "DoAction", &(i,)).await {
+                Ok(ok) => (
+                    Some(ok),
+                    format!("action:{}", names[idx].to_lowercase()),
+                    None,
+                ),
+                Err(CallError::Timeout(_)) => (None, "dispatched".into(), None),
+                Err(CallError::Gone(_)) => return Ok(stale("The element disappeared.")),
+                Err(CallError::Other(m)) => return Err(err(format!("DoAction: {m}"))),
+            }
+        }
+        Action::Focus => {
+            if !ifaces.component {
+                return Ok(Outcome::unavailable(
+                    Reason::NoAction,
+                    "The element cannot take keyboard focus.",
+                ));
+            }
+            match bus::acc_call::<_, bool>(ax, &obj, COMPONENT, "GrabFocus", &()).await {
+                Ok(ok) => (Some(ok), "grab_focus".into(), None),
+                Err(CallError::Timeout(_)) => (None, "dispatched".into(), None),
+                Err(CallError::Gone(_)) => return Ok(stale("The element disappeared.")),
+                Err(CallError::Other(m)) => return Err(err(format!("GrabFocus: {m}"))),
+            }
+        }
+        Action::SetText(text) => {
+            let editable = ifaces.editable_text
+                && states.has(state::EDITABLE)
+                && !states.has(state::READ_ONLY)
+                && taint != Taint::Terminal;
+            if !editable {
+                return Ok(Outcome::unavailable(
+                    Reason::NotEditable,
+                    "Only editable text fields accept text; target a text field.",
+                ));
+            }
+            let edit = AxEdit { ax, obj: &obj };
+            match set_text_with(&edit, text, taint == Taint::None).await {
+                Ok(o) => (o.ok, o.method.to_string(), o.error),
+                Err(CallError::Gone(_)) => return Ok(stale("The element disappeared.")),
+                Err(e) => return Err(err(format!("set_text: {}", e.message()))),
+            }
+        }
+    };
+    // After "dispatched" the app is busy (often a modal dialog): skip the read-back.
+    let post = if ok.is_some() {
+        post_state(ax, &obj, taint).await
+    } else {
+        None
+    };
+    Ok(Outcome::Ok(ActionResult {
+        ok,
+        action: action.name().to_string(),
+        method,
+        error,
+        post,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn click_action_priority() {
+        assert_eq!(pick_click_action(&names(&["click"])), Some(0));
+        assert_eq!(pick_click_action(&names(&["SetFocus", "Press"])), Some(1));
+        assert_eq!(
+            pick_click_action(&names(&["toggle", "activate", "Press"])),
+            Some(2)
+        );
+        assert_eq!(pick_click_action(&names(&["jump", "toggle"])), Some(0));
+        assert_eq!(
+            pick_click_action(&names(&["SetFocus", "ShowMenu"])),
+            Some(1)
+        );
+        assert_eq!(pick_click_action(&names(&["ShowMenu", "Press"])), Some(1));
+        assert_eq!(pick_click_action(&names(&["Open"])), Some(0));
+        assert_eq!(pick_click_action(&names(&["SetFocus"])), None);
+        assert_eq!(pick_click_action(&[]), None);
+    }
+
+    fn app(name: &str, pid: Option<u32>) -> AppRoot {
+        AppRoot {
+            obj: ObjRef {
+                bus: ":1.1".into(),
+                path: "/".into(),
+            },
+            name: name.into(),
+            pid,
+        }
+    }
+
+    #[test]
+    fn pid_split_happens_before_names() {
+        let apps = vec![app("", Some(10)), app("", Some(20)), app("", None)];
+        let (hit, rest) = split_by_pid(apps, Some(20));
+        assert_eq!(hit.len(), 1);
+        assert_eq!(rest.len(), 2);
+        let (hit, rest) = split_by_pid(vec![app("", Some(10))], None);
+        assert!(hit.is_empty() && rest.len() == 1);
+    }
+
+    #[test]
+    fn name_match_never_selects_every_app() {
+        let apps = || vec![app("mousepad", Some(10)), app("kate", Some(20))];
+        // Title only: no app is selected (no titles of unrelated apps leak).
+        let (sel, _) = match_by_name(
+            apps(),
+            &WindowHint {
+                title: Some("Secret plans".into()),
+                ..Default::default()
+            },
+        );
+        assert!(sel.is_empty());
+        let (sel, how) = match_by_name(
+            apps(),
+            &WindowHint {
+                app_id: Some("org.kde.kate".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(sel.len(), 1);
+        assert_eq!(how, MatchedBy::AppId);
+        let (sel, how) = match_by_name(
+            apps(),
+            &WindowHint {
+                wm_class: Some("Mousepad".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(sel[0].name, "mousepad");
+        assert_eq!(how, MatchedBy::Name);
+    }
+}
