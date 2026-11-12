@@ -107,7 +107,7 @@ pub struct FindRequest {
 }
 
 /// An action on an element `ref` returned by [`crate::find`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// AT-SPI Action interface: the first of `click|press|activate|jump|toggle`.
     Click,
@@ -116,6 +116,12 @@ pub enum Action {
     /// `EditableText.SetTextContents`, falling back to delete + insert.
     /// The text comes from the caller (bridges read it from stdin, never argv).
     SetText(String),
+    /// Bring the element to a state; nothing is sent when it is already there.
+    Ensure(crate::plan::Goal),
+    /// `Component.ScrollTo(ANYWHERE)`.
+    ScrollTo,
+    /// Write `Value.CurrentValue` (refused outside the element's range).
+    SetValue(f64),
 }
 
 /// `--expect-json`: what `ax-find` printed for the element.
@@ -155,6 +161,13 @@ impl Action {
             Action::Click => "click",
             Action::Focus => "focus",
             Action::SetText(_) => "set_text",
+            Action::Ensure(crate::plan::Goal::Checked) => "ensure_checked",
+            Action::Ensure(crate::plan::Goal::Unchecked) => "ensure_unchecked",
+            Action::Ensure(crate::plan::Goal::Expanded) => "ensure_expanded",
+            Action::Ensure(crate::plan::Goal::Collapsed) => "ensure_collapsed",
+            Action::Ensure(crate::plan::Goal::Selected) => "ensure_selected",
+            Action::ScrollTo => "scroll_to",
+            Action::SetValue(_) => "set_value",
         }
     }
 }
@@ -185,6 +198,12 @@ pub enum Reason {
     ScreenReaderActive,
     /// `--expect-json` did not match the element at the ref.
     ElementChanged,
+    /// `ensure-*`, `scroll-to` or `set-value` has no supported way on this element.
+    UnsupportedAction,
+    /// The goal needs pointer or keyboard input (Qt native combo popup on Wayland).
+    RequiresInput,
+    /// `set-value` outside the element's range; `range` gives it.
+    ValueOutOfRange,
 }
 
 impl Reason {
@@ -200,6 +219,9 @@ impl Reason {
             Reason::NotEditable => "not_editable",
             Reason::ScreenReaderActive => "screen_reader_active",
             Reason::ElementChanged => "element_changed",
+            Reason::UnsupportedAction => "unsupported_action",
+            Reason::RequiresInput => "requires_input",
+            Reason::ValueOutOfRange => "value_out_of_range",
         }
     }
 }
@@ -214,6 +236,15 @@ pub struct Unavailable {
     /// Set on every `ax-action` answer; absent on the other commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// `value_out_of_range`: the element's range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<ValueRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ValueRange {
+    pub min: f64,
+    pub max: f64,
 }
 
 impl Unavailable {
@@ -223,6 +254,7 @@ impl Unavailable {
             hint: hint.into(),
             candidates: Vec::new(),
             delivery: None,
+            range: None,
         }
     }
 
@@ -488,6 +520,12 @@ pub struct PostState {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub value_redacted: bool,
+    /// Present when the element is expandable or reports expanded / collapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    /// Present when the element is selectable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +545,9 @@ pub struct ActionResult {
     pub post: Option<PostState>,
     /// `sent` after a reply, `sent_unverified` without one.
     pub delivery: Delivery,
+    /// `ensure-*` only: the element was already in the goal state (nothing sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already: Option<bool>,
 }
 
 /// A runtime failure (bridges exit 1). Missing pieces are [`Outcome::Unavailable`] instead.

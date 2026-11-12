@@ -10,7 +10,7 @@
 //! AxFeatures,
 //!
 //! let req = ax.request(hint);                      // FindRequest
-//! let req = ax.request(std::io::stdin().lock())?;  // ActionRequest; Usage -> exit 2
+//! let req = ax.request(x11, std::io::stdin().lock())?;  // ActionRequest; Usage -> exit 2
 //! println!("{}", cu_atspi::features_json());       // ax-features
 //! ```
 
@@ -95,7 +95,9 @@ pub struct AxActionFlags {
     /// An element `ref` from that `ax-find`.
     #[arg(long = "ref")]
     pub element_ref: String,
-    /// The action (`click`, `focus`, `set-text`).
+    /// The action: `click`, `focus`, `set-text`, `ensure-checked`,
+    /// `ensure-unchecked`, `ensure-expanded`, `ensure-collapsed`,
+    /// `ensure-selected`, `scroll-to`, `set-value` (needs `--expect-json`).
     #[arg(long, value_parser = parse_action_kind)]
     pub action: ActionKind,
     /// stdin is one JSON object `{"expect":{role,name,accessible_id},"text"?}`
@@ -105,15 +107,17 @@ pub struct AxActionFlags {
 }
 
 impl AxActionFlags {
-    /// The full request, reading stdin when the action needs it. A
+    /// The full request, reading stdin when the action needs it. `x11`:
+    /// the bridge runs on an X11 session (x11-bridge), else Wayland. A
     /// [`RequestError::Usage`] exits 2, [`RequestError::Io`] exits 1.
-    pub fn request(&self, stdin: impl Read) -> Result<ActionRequest, RequestError> {
+    pub fn request(&self, x11: bool, stdin: impl Read) -> Result<ActionRequest, RequestError> {
         let (action, expect) = action_input(self.action, self.expect_json, stdin)?;
         Ok(ActionRequest {
             element_ref: self.element_ref.clone(),
             scope: self.scope.clone(),
             action,
             expect,
+            x11,
         })
     }
 }
@@ -278,7 +282,8 @@ mod tests {
         .unwrap() else {
             panic!()
         };
-        let req = ax.request(" hi\n".as_bytes()).unwrap();
+        let req = ax.request(true, " hi\n".as_bytes()).unwrap();
+        assert!(req.x11);
         assert_eq!(req.scope, "v1|:1.2|/w|7");
         assert_eq!(req.element_ref, ":1.2/e");
         assert_eq!(req.action, Action::SetText(" hi\n".into()));
@@ -294,8 +299,11 @@ mod tests {
         .unwrap() else {
             panic!()
         };
-        assert_eq!(ax.request(&b"ignored"[..]).unwrap().action, Action::Click);
-        assert_eq!(ax.request(&b"ignored"[..]).unwrap().expect, None);
+        assert_eq!(
+            ax.request(false, &b"ignored"[..]).unwrap().action,
+            Action::Click
+        );
+        assert_eq!(ax.request(false, &b"ignored"[..]).unwrap().expect, None);
     }
 
     #[test]
@@ -315,6 +323,7 @@ mod tests {
         };
         let req = ax
             .request(
+                false,
                 r#"{"expect":{"role":"entry","name":"Name","accessible_id":null},"text":"hi"}"#
                     .as_bytes(),
             )
@@ -322,7 +331,40 @@ mod tests {
         assert_eq!(req.action, Action::SetText("hi".into()));
         assert_eq!(req.expect.unwrap().name, "Name");
         // Raw text is a usage error under --expect-json.
-        assert!(ax.request("hi".as_bytes()).unwrap_err().is_usage());
+        assert!(ax.request(false, "hi".as_bytes()).unwrap_err().is_usage());
+    }
+
+    #[test]
+    fn new_action_values_parse() {
+        for (arg, want) in [
+            ("ensure-checked", Action::Ensure(crate::plan::Goal::Checked)),
+            (
+                "ensure-collapsed",
+                Action::Ensure(crate::plan::Goal::Collapsed),
+            ),
+            ("scroll-to", Action::ScrollTo),
+        ] {
+            let Cmd::AxAction { ax } =
+                parse(&["ax-action", "--scope", "s", "--ref", "r", "--action", arg]).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(ax.request(false, &b""[..]).unwrap().action, want);
+        }
+        let Cmd::AxAction { ax } = parse(&[
+            "ax-action",
+            "--scope",
+            "s",
+            "--ref",
+            "r",
+            "--action",
+            "set-value",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        // set-value without --expect-json: usage error (exit 2).
+        assert!(ax.request(false, &b"42"[..]).unwrap_err().is_usage());
     }
 
     #[test]

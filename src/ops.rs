@@ -11,7 +11,7 @@ use zbus::Connection;
 
 use crate::bus::{
     self, A11y, ACCESSIBLE, ACTION, APPLICATION, Ax, COMPONENT, CallError, EDITABLE_TEXT, ObjRef,
-    REGISTRY, ROOT_PATH, TEXT, VALUE, WireRef,
+    REGISTRY, ROOT_PATH, SELECTION, TEXT, VALUE, WireRef,
 };
 use crate::edit::{EditOps, set_text_with};
 use crate::frame::{FrameMapping, classify_frame};
@@ -19,6 +19,10 @@ use crate::identity::{
     IdentityCounts, IdentityKey, accessible_id_in, expect_matches, nearest_listed,
 };
 use crate::lease::{self, LeaseError, LeaseStore, StatusOps};
+use crate::plan::{
+    Goal, PlanInput, PlanKind, Step, check_range, checkable, expandable, goal_reached,
+    pick_click_action, plan, selectable, value_matches,
+};
 use crate::request::ActionRequest;
 use crate::roles::{States, ax_role, role_from_u32, role_name, state};
 use crate::scope::{Scope, ScopeCheck, names_window, reaches_window, same_bus};
@@ -247,6 +251,7 @@ struct Ifaces {
     text: bool,
     editable_text: bool,
     value: bool,
+    selection: bool,
 }
 
 fn parse_ifaces(names: &[String]) -> Ifaces {
@@ -257,6 +262,7 @@ fn parse_ifaces(names: &[String]) -> Ifaces {
         text: has(TEXT),
         editable_text: has(EDITABLE_TEXT),
         value: has(VALUE),
+        selection: has(SELECTION),
     }
 }
 
@@ -1258,19 +1264,6 @@ async fn find_inner(
 
 // ---------------------------------------------------------------- action
 
-/// Qt menu-bar items expose only `ShowMenu`; `open` covers other menu buttons.
-const CLICK_ACTIONS: &[&str] = &[
-    "click", "press", "activate", "jump", "toggle", "showmenu", "open",
-];
-
-/// Index of the first click-like action, by priority of `CLICK_ACTIONS`.
-pub(crate) fn pick_click_action(names: &[String]) -> Option<usize> {
-    let lower: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
-    CLICK_ACTIONS
-        .iter()
-        .find_map(|want| lower.iter().position(|n| n == want))
-}
-
 fn stale(hint: &str) -> Outcome<ActionResult> {
     Outcome::unavailable(
         Reason::StaleElement,
@@ -1316,18 +1309,6 @@ fn out_of_scope() -> Outcome<ActionResult> {
         Reason::OutOfScope,
         "The element is not inside the window app_ax_find searched. Call app_ax_find again.",
     )
-}
-
-fn checkable(role: Role, states: &States) -> bool {
-    states.has(state::CHECKABLE)
-        || matches!(
-            role,
-            Role::CheckBox
-                | Role::RadioButton
-                | Role::ToggleButton
-                | Role::CheckMenuItem
-                | Role::RadioMenuItem
-        )
 }
 
 /// Taint inherited from the ancestors below the window (password text or
@@ -1381,6 +1362,341 @@ async fn post_state(ax: &Ax, obj: &ObjRef, taint: Taint) -> Option<PostState> {
         checked: checkable(role, &states).then(|| states.has(state::CHECKED)),
         value,
         value_redacted,
+        expanded: expandable(&states).then(|| states.has(state::EXPANDED)),
+        selected: selectable(&states).then(|| states.has(state::SELECTED)),
+    })
+}
+
+/// Read-back window after a sent `ensure-*` / `set-value` (toolkits such as
+/// GTK 3 run the action from an idle handler, after the reply).
+const READBACK_WINDOW: Duration = Duration::from_millis(1500);
+const READBACK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Poll `check` until it reports the goal (`Some(true)`) or the window ends.
+/// `None` = the last read failed.
+async fn read_back<F, Fut>(check: F) -> Option<bool>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<bool>>,
+{
+    let end = Instant::now() + READBACK_WINDOW;
+    loop {
+        let seen = check().await;
+        if seen == Some(true) || Instant::now() >= end {
+            return seen;
+        }
+        tokio::time::sleep(READBACK_INTERVAL).await;
+    }
+}
+
+/// How a call that can change the app went.
+enum Sent {
+    Replied(bool),
+    /// No reply in time (a modal dialog blocks it): dispatched.
+    NoReply,
+    /// The element vanished: stale, effect unknown.
+    Gone,
+    /// The app answered with an error (unsupported method, refused write).
+    Rejected,
+}
+
+/// Classify a mutating call. A "gone"-class error whose element still exists
+/// is the app refusing the call (e.g. an unknown method), not a vanished element.
+async fn sent<T>(ax: &Ax, obj: &ObjRef, r: R2<T>, replied: impl FnOnce(T) -> bool) -> Sent {
+    match r {
+        Ok(v) => Sent::Replied(replied(v)),
+        Err(CallError::Timeout(_)) => Sent::NoReply,
+        Err(CallError::Gone(_)) => match read_states(ax, obj).await {
+            Ok(s) if !s.has(state::DEFUNCT) => Sent::Rejected,
+            _ => Sent::Gone,
+        },
+        Err(CallError::Other(_)) => Sent::Rejected,
+    }
+}
+
+/// The parts of a result that depend on the action.
+struct Done {
+    ok: Option<bool>,
+    method: String,
+    error: Option<String>,
+    delivery: Delivery,
+    already: Option<bool>,
+}
+
+impl Done {
+    fn replied(ok: bool, method: impl Into<String>) -> Done {
+        Done {
+            ok: Some(ok),
+            method: method.into(),
+            error: None,
+            delivery: Delivery::Sent,
+            already: None,
+        }
+    }
+
+    fn dispatched() -> Done {
+        Done {
+            ok: None,
+            method: "dispatched".into(),
+            error: None,
+            delivery: Delivery::SentUnverified,
+            already: None,
+        }
+    }
+
+    fn unverified(method: impl Into<String>, error: &str) -> Done {
+        Done {
+            ok: None,
+            method: method.into(),
+            error: Some(error.into()),
+            delivery: Delivery::SentUnverified,
+            already: None,
+        }
+    }
+
+    fn rejected(method: impl Into<String>, error: &str) -> Done {
+        Done {
+            ok: Some(false),
+            method: method.into(),
+            error: Some(error.into()),
+            delivery: Delivery::Sent,
+            already: None,
+        }
+    }
+}
+
+fn unsupported(hint: &str) -> Outcome<ActionResult> {
+    Outcome::unavailable(Reason::UnsupportedAction, hint)
+}
+
+/// Is the app's toolkit Qt? Unknown counts as not Qt: a wrong guess only
+/// means a read-back that does not confirm the goal (`sent_unverified`).
+async fn is_qt(ax: &Ax, bus_name: &str) -> bool {
+    let root = ObjRef {
+        bus: bus_name.to_string(),
+        path: ROOT_PATH.into(),
+    };
+    toolkit_name(ax, &root)
+        .await
+        .is_some_and(|t| t.to_lowercase().contains("qt"))
+}
+
+/// The parent, when it is inside the scoped window and has Selection.
+async fn selection_parent(ax: &Ax, obj: &ObjRef, scope: &Scope) -> Option<ObjRef> {
+    if obj.path == scope.window_path {
+        return None;
+    }
+    let parent = bus::acc_parent(ax, obj).await.ok()?;
+    if parent.is_null() || parent.bus != obj.bus {
+        return None;
+    }
+    read_ifaces(ax, &parent).await.selection.then_some(parent)
+}
+
+/// `GetIndexInParent`, revalidated: the parent's child at that index must
+/// be this element (a list can change between the two calls).
+async fn index_in_parent(ax: &Ax, obj: &ObjRef, parent: &ObjRef) -> Option<i32> {
+    let index: i32 = bus::acc_call(ax, obj, ACCESSIBLE, "GetIndexInParent", &())
+        .await
+        .ok()?;
+    if index < 0 {
+        return None;
+    }
+    let child: WireRef = bus::acc_call(ax, parent, ACCESSIBLE, "GetChildAtIndex", &(index,))
+        .await
+        .ok()?;
+    (ObjRef::from_wire(child) == *obj).then_some(index)
+}
+
+async fn states_reach(ax: &Ax, obj: &ObjRef, goal: Goal) -> Option<bool> {
+    match read_states(ax, obj).await {
+        Ok(s) if !s.has(state::DEFUNCT) => Some(goal_reached(goal, &s)),
+        _ => None,
+    }
+}
+
+struct Target<'a> {
+    ax: &'a Ax,
+    obj: &'a ObjRef,
+    scope: &'a Scope,
+    role: Role,
+    states: States,
+    ifaces: &'a Ifaces,
+    x11: bool,
+}
+
+async fn ensure(t: &Target<'_>, goal: Goal) -> std::result::Result<Done, Outcome<ActionResult>> {
+    let (ax, obj) = (t.ax, t.obj);
+    let names = if t.ifaces.action {
+        let n = read_n_actions(ax, obj).await;
+        read_action_names(ax, obj, n).await
+    } else {
+        Vec::new()
+    };
+    let reached = goal_reached(goal, &t.states);
+    let parent = if goal == Goal::Selected && selectable(&t.states) && !reached {
+        selection_parent(ax, obj, t.scope).await
+    } else {
+        None
+    };
+    let qt = t.role == Role::ComboBox
+        && matches!(goal, Goal::Expanded | Goal::Collapsed)
+        && !t.x11
+        && !reached
+        && is_qt(ax, &obj.bus).await;
+    let input = PlanInput {
+        role: Some(t.role),
+        states: t.states,
+        actions: &names,
+        component: t.ifaces.component,
+        value: t.ifaces.value,
+        parent_selection: parent.is_some(),
+        qt,
+        x11: t.x11,
+    };
+    let (outcome, method) = match plan(PlanKind::Ensure(goal), &input) {
+        Step::NoOp => {
+            return Ok(Done {
+                ok: Some(true),
+                method: "none".into(),
+                error: None,
+                delivery: Delivery::NotSent,
+                already: Some(true),
+            });
+        }
+        Step::Unsupported(hint) => return Err(unsupported(hint)),
+        Step::RequiresInput => {
+            return Err(Outcome::unavailable(
+                Reason::RequiresInput,
+                "This Qt combo box opens its list as a separate window on Wayland, which \
+                 accessibility cannot reach; click it with the pointer instead.",
+            ));
+        }
+        Step::DoAction(idx) => {
+            let i = i32::try_from(idx).unwrap_or(0);
+            let r = bus::acc_call::<_, bool>(ax, obj, ACTION, "DoAction", &(i,)).await;
+            (
+                sent(ax, obj, r, |b| b).await,
+                format!("action:{}", names[idx].trim().to_lowercase()),
+            )
+        }
+        Step::SelectChild => {
+            let parent = parent.ok_or_else(|| unsupported("The element cannot be selected."))?;
+            let Some(index) = index_in_parent(ax, obj, &parent).await else {
+                return Err(stale(
+                    "The element's position in its list changed while selecting it.",
+                ));
+            };
+            let r =
+                bus::acc_call::<_, bool>(ax, &parent, SELECTION, "SelectChild", &(index,)).await;
+            (sent(ax, obj, r, |b| b).await, "select_child".into())
+        }
+        Step::ScrollTo | Step::SetValue => {
+            return Err(unsupported("The element cannot be changed this way."));
+        }
+    };
+    let mut done = match outcome {
+        Sent::Replied(true) => match read_back(|| states_reach(ax, obj, goal)).await {
+            Some(true) => Done::replied(true, method),
+            Some(false) => Done::unverified(
+                method,
+                &format!("the app answered, but the element is not {}", goal.word()),
+            ),
+            None => Done::unverified(
+                method,
+                "the app answered, but the element could not be read back",
+            ),
+        },
+        Sent::Replied(false) => Done::rejected(method, "the app refused the action"),
+        Sent::Rejected => Done::rejected(method, "the app rejected the call"),
+        Sent::NoReply => Done::dispatched(),
+        Sent::Gone => return Err(stale_sent("The element disappeared.")),
+    };
+    done.already = Some(false);
+    Ok(done)
+}
+
+async fn scroll_to(t: &Target<'_>) -> std::result::Result<Done, Outcome<ActionResult>> {
+    /// `AtspiScrollType` ANYWHERE.
+    const SCROLL_ANYWHERE: u32 = 6;
+    let input = PlanInput {
+        role: Some(t.role),
+        states: t.states,
+        component: t.ifaces.component,
+        ..Default::default()
+    };
+    if let Step::Unsupported(hint) = plan(PlanKind::ScrollTo, &input) {
+        return Err(unsupported(hint));
+    }
+    let r = bus::acc_call::<_, bool>(t.ax, t.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,)).await;
+    Ok(match sent(t.ax, t.obj, r, |b| b).await {
+        Sent::Replied(ok) => Done::replied(ok, "scroll_to"),
+        Sent::Rejected => Done::rejected(
+            "scroll_to",
+            "the app does not support scrolling this element into view",
+        ),
+        Sent::NoReply => Done::dispatched(),
+        Sent::Gone => return Err(stale_sent("The element disappeared.")),
+    })
+}
+
+async fn set_value(t: &Target<'_>, value: f64) -> std::result::Result<Done, Outcome<ActionResult>> {
+    const METHOD: &str = "set_current_value";
+    let (ax, obj) = (t.ax, t.obj);
+    let input = PlanInput {
+        role: Some(t.role),
+        states: t.states,
+        value: t.ifaces.value,
+        ..Default::default()
+    };
+    if let Step::Unsupported(hint) = plan(PlanKind::SetValue, &input) {
+        return Err(unsupported(hint));
+    }
+    let (min, max, step) = tokio::join!(
+        bus::acc_prop::<f64>(ax, obj, VALUE, "MinimumValue"),
+        bus::acc_prop::<f64>(ax, obj, VALUE, "MaximumValue"),
+        bus::acc_prop::<f64>(ax, obj, VALUE, "MinimumIncrement"),
+    );
+    let step = step.ok();
+    if let Err((min, max)) = check_range(value, min.ok(), max.ok()) {
+        let mut u = Unavailable::new(
+            Reason::ValueOutOfRange,
+            "The value lies outside the control's range; choose a value inside `range`.",
+        );
+        u.range = Some(ValueRange { min, max });
+        return Err(Outcome::Unavailable(u));
+    }
+    let r = bus::acc_set_prop(
+        ax,
+        obj,
+        VALUE,
+        "CurrentValue",
+        zbus::zvariant::Value::F64(value),
+    )
+    .await;
+    Ok(match sent(ax, obj, r, |()| true).await {
+        Sent::Replied(_) => {
+            let check = || async {
+                bus::acc_prop::<f64>(ax, obj, VALUE, "CurrentValue")
+                    .await
+                    .ok()
+                    .map(|read| value_matches(read, value, step))
+            };
+            match read_back(check).await {
+                Some(true) => Done::replied(true, METHOD),
+                Some(false) => Done::unverified(
+                    METHOD,
+                    "the app answered, but the read-back does not show the requested value",
+                ),
+                None => Done::unverified(
+                    METHOD,
+                    "the app answered, but the value could not be read back",
+                ),
+            }
+        }
+        Sent::Rejected => Done::rejected(METHOD, "the app refused the value"),
+        Sent::NoReply => Done::dispatched(),
+        Sent::Gone => return Err(stale_sent("The element disappeared.")),
     })
 }
 
@@ -1436,6 +1752,7 @@ pub async fn act(req: &ActionRequest) -> Result<Outcome<ActionResult>> {
         &req.action,
         &req.scope,
         req.expect.as_ref(),
+        req.x11,
     )
     .await
 }
@@ -1449,7 +1766,7 @@ pub async fn action(
     action: &Action,
     scope: &str,
 ) -> Result<Outcome<ActionResult>> {
-    action_checked(element_ref, action, scope, None).await
+    action_checked(element_ref, action, scope, None, false).await
 }
 
 async fn action_checked(
@@ -1457,6 +1774,7 @@ async fn action_checked(
     action: &Action,
     scope: &str,
     expect: Option<&Expect>,
+    x11: bool,
 ) -> Result<Outcome<ActionResult>> {
     let obj = ObjRef::parse(element_ref)
         .filter(|r| !r.is_null())
@@ -1468,7 +1786,7 @@ async fn action_checked(
     deadline(
         ACTION_DEADLINE,
         "ax-action",
-        action_inner(obj, action, scope, expect),
+        action_inner(obj, action, scope, expect, x11),
     )
     .await
     .map(with_delivery)
@@ -1479,6 +1797,7 @@ async fn action_inner(
     action: &Action,
     scope: Scope,
     expect: Option<&Expect>,
+    x11: bool,
 ) -> Result<Outcome<ActionResult>> {
     let a11y = match bus::connect_a11y().await {
         Outcome::Ok(a) => a,
@@ -1555,6 +1874,43 @@ async fn action_inner(
     let any_terminal = inherited == Taint::Terminal || own_taint == Taint::Terminal;
     let any_taint = inherited != Taint::None || own_taint != Taint::None;
 
+    let target = Target {
+        ax,
+        obj: &obj,
+        scope: &scope,
+        role,
+        states,
+        ifaces: &ifaces,
+        x11,
+    };
+    let planned = match action {
+        Action::Ensure(goal) => Some(ensure(&target, *goal).await),
+        Action::ScrollTo => Some(scroll_to(&target).await),
+        Action::SetValue(v) => Some(set_value(&target, *v).await),
+        _ => None,
+    };
+    if let Some(planned) = planned {
+        let done = match planned {
+            Ok(done) => done,
+            Err(answer) => return Ok(answer),
+        };
+        // After "dispatched" the app is busy (often a modal dialog): skip the read-back.
+        let post = if done.method == "dispatched" {
+            None
+        } else {
+            post_state(ax, &obj, taint).await
+        };
+        return Ok(Outcome::Ok(ActionResult {
+            ok: done.ok,
+            action: action.name().to_string(),
+            method: done.method,
+            error: done.error,
+            post,
+            delivery: done.delivery,
+            already: done.already,
+        }));
+    }
+
     let (ok, method, error): (Option<bool>, String, Option<String>) = match action {
         Action::Click => {
             if !ifaces.action {
@@ -1618,6 +1974,9 @@ async fn action_inner(
                 Err(e) => return Err(err(format!("set_text: {}", e.message()))),
             }
         }
+        Action::Ensure(_) | Action::ScrollTo | Action::SetValue(_) => {
+            return Err(err("planned action fell through"));
+        }
     };
     // After "dispatched" the app is busy (often a modal dialog): skip the read-back.
     let post = if ok.is_some() {
@@ -1632,35 +1991,13 @@ async fn action_inner(
         error,
         post,
         delivery: Delivery::of_reply(ok),
+        already: None,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn names(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn click_action_priority() {
-        assert_eq!(pick_click_action(&names(&["click"])), Some(0));
-        assert_eq!(pick_click_action(&names(&["SetFocus", "Press"])), Some(1));
-        assert_eq!(
-            pick_click_action(&names(&["toggle", "activate", "Press"])),
-            Some(2)
-        );
-        assert_eq!(pick_click_action(&names(&["jump", "toggle"])), Some(0));
-        assert_eq!(
-            pick_click_action(&names(&["SetFocus", "ShowMenu"])),
-            Some(1)
-        );
-        assert_eq!(pick_click_action(&names(&["ShowMenu", "Press"])), Some(1));
-        assert_eq!(pick_click_action(&names(&["Open"])), Some(0));
-        assert_eq!(pick_click_action(&names(&["SetFocus"])), None);
-        assert_eq!(pick_click_action(&[]), None);
-    }
 
     fn app(name: &str, pid: Option<u32>) -> AppRoot {
         AppRoot {

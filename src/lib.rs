@@ -19,6 +19,7 @@ pub mod guard;
 pub mod identity;
 mod lease;
 mod ops;
+pub mod plan;
 mod request;
 pub mod roles;
 mod scope;
@@ -118,6 +119,9 @@ mod json_tests {
             (Reason::NotEditable, "not_editable"),
             (Reason::OutOfScope, "out_of_scope"),
             (Reason::ElementChanged, "element_changed"),
+            (Reason::UnsupportedAction, "unsupported_action"),
+            (Reason::RequiresInput, "requires_input"),
+            (Reason::ValueOutOfRange, "value_out_of_range"),
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(s));
             assert_eq!(r.as_str(), s);
@@ -242,6 +246,7 @@ mod json_tests {
             error: None,
             post: None,
             delivery: Delivery::SentUnverified,
+            already: None,
         };
         assert_eq!(
             serde_json::to_value(a).unwrap(),
@@ -255,6 +260,49 @@ mod json_tests {
             serde_json::to_value(u).unwrap(),
             json!({"unavailable": "element_changed", "hint": "h", "delivery": "not_sent"})
         );
+        let mut range =
+            Unavailable::new(Reason::ValueOutOfRange, "h").with_delivery(Delivery::NotSent);
+        range.range = Some(ValueRange {
+            min: 0.0,
+            max: 100.0,
+        });
+        assert_eq!(
+            serde_json::to_value(Outcome::<ActionResult>::Unavailable(range)).unwrap(),
+            json!({"unavailable": "value_out_of_range", "hint": "h", "delivery": "not_sent",
+                   "range": {"min": 0.0, "max": 100.0}})
+        );
+        let ensured = ActionResult {
+            ok: Some(true),
+            action: "ensure_checked".into(),
+            method: "none".into(),
+            error: None,
+            post: Some(PostState {
+                focused: false,
+                checked: Some(true),
+                value: None,
+                value_redacted: false,
+                expanded: None,
+                selected: Some(false),
+            }),
+            delivery: Delivery::NotSent,
+            already: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(ensured).unwrap(),
+            json!({"ok": true, "action": "ensure_checked", "method": "none",
+                   "post": {"focused": false, "checked": true, "selected": false},
+                   "delivery": "not_sent", "already": true})
+        );
+        for (a, n) in [
+            (Action::Ensure(plan::Goal::Unchecked), "ensure_unchecked"),
+            (Action::Ensure(plan::Goal::Expanded), "ensure_expanded"),
+            (Action::Ensure(plan::Goal::Collapsed), "ensure_collapsed"),
+            (Action::Ensure(plan::Goal::Selected), "ensure_selected"),
+            (Action::ScrollTo, "scroll_to"),
+            (Action::SetValue(1.0), "set_value"),
+        ] {
+            assert_eq!(a.name(), n);
+        }
     }
 
     #[test]

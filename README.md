@@ -70,13 +70,19 @@ pub struct FindRequest {
     pub skeleton: bool,                 // --skeleton: containers only, with child_count
 }
 
-pub enum Action { Click, Focus, SetText(String) }
+pub enum Action {
+    Click, Focus, SetText(String),
+    Ensure(plan::Goal),                 // Checked | Unchecked | Expanded | Collapsed | Selected
+    ScrollTo,
+    SetValue(f64),
+}
 
 pub struct ActionRequest {
     pub element_ref: String,
     pub scope: String,
     pub action: Action,
     pub expect: Option<Expect>,         // --expect-json: { role, name, accessible_id }
+    pub x11: bool,                      // the bridge's session is X11 (else Wayland)
 }
 ```
 
@@ -130,7 +136,9 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 <bridge> ax-restore --holder-pid <pid>
 <bridge> ax-find    --window <id> [--role R] [--title-contains T] [--all] [--include-hidden] [--max-nodes N] [--max-depth N]
                     [--window-ref REF] [--deadline-ms N] [--root-ref REF --scope S] [--skeleton]
-<bridge> ax-action  --scope <scope> --ref <ref> --action click|focus|set-text [--expect-json]
+<bridge> ax-action  --scope <scope> --ref <ref> --action <action> [--expect-json]
+                    # <action>: click focus set-text ensure-checked ensure-unchecked ensure-expanded
+                    #           ensure-collapsed ensure-selected scroll-to set-value (needs --expect-json)
                     # set-text: text on stdin; with --expect-json stdin is one JSON object
 <bridge> ax-features                                                               # {"ax_features":[...]}
 ```
@@ -149,6 +157,9 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 | `find.deadline` | `ax-find --deadline-ms <n>` |
 | `find.root` | `ax-find --root-ref <ref> --scope <scope>`; result key `root_ref` |
 | `find.skeleton` | `ax-find --skeleton`; element field `child_count` |
+| `action.ensure` | `ensure-checked`, `ensure-unchecked`, `ensure-expanded`, `ensure-collapsed`, `ensure-selected`; result key `already`; `post.expanded`, `post.selected`; reasons `unsupported_action`, `requires_input` |
+| `action.scroll_to` | `--action scroll-to`; reason `unsupported_action` |
+| `action.set_value` | `--action set-value` (number in `--expect-json`); reasons `unsupported_action`, `value_out_of_range` |
 
 The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in place of `--window`. Unavailable results print JSON and exit 0; bad usage (including invalid UTF-8 on the set-text stdin) exits 2.
 
@@ -243,24 +254,31 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 {"ok": false, "action": "set_text", "method": "delete_insert", "error": "InsertText failed; the previous text was put back", "post": {"focused": true, "value": "old"}, "delivery": "sent"}
 {"ok": true, "action": "set_text", "method": "set_text_contents", "post": {"focused": true, "value": "hello"}, "delivery": "sent"}
 {"ok": true, "action": "focus", "method": "grab_focus", "post": {"focused": true, "checked": false}, "delivery": "sent"}
+{"ok": true, "action": "ensure_checked", "method": "action:click", "already": false, "post": {"focused": false, "checked": true}, "delivery": "sent"}
+{"ok": true, "action": "ensure_checked", "method": "none", "already": true, "post": {"focused": false, "checked": true}, "delivery": "not_sent"}
+{"ok": null, "action": "ensure_expanded", "method": "action:activate", "already": false, "error": "the app answered, but the element is not expanded", "post": {"focused": false, "expanded": false}, "delivery": "sent_unverified"}
+{"ok": true, "action": "set_value", "method": "set_current_value", "post": {"focused": false, "value": "42"}, "delivery": "sent"}
+{"unavailable": "value_out_of_range", "hint": "...", "delivery": "not_sent", "range": {"min": 0.0, "max": 100.0}}
 {"unavailable": "element_changed", "hint": "...", "delivery": "not_sent"}
 ```
 
-`--expect-json`: stdin is exactly one UTF-8 JSON object (whitespace around it allowed), replacing the raw `set-text` stdin:
+`--expect-json`: stdin is exactly one UTF-8 JSON object (whitespace around it allowed), replacing the raw `set-text` stdin (`value` only for `set-value`):
 
 ```json
-{"expect": {"role": "check box", "name": "Word wrap", "accessible_id": "wrap-toggle"}, "text": "only for set-text"}
+{"expect": {"role": "check box", "name": "Word wrap", "accessible_id": "wrap-toggle"}, "text": "only for set-text", "value": 42.5}
 ```
 
-`expect` and its three keys are required (`accessible_id` may be null); `text` is required for `set-text` and refused for other actions; `value` is refused. Unknown or duplicate keys, wrong types, invalid UTF-8 or JSON, a top-level value that is not an object, and trailing data are usage errors (exit 2) before any D-Bus call; the error never quotes the input. After the scope checks the element's role, name and accessible id are read, the ancestors' terminal taint is applied as in `ax-find`, and any difference is `element_changed` with nothing sent.
+`expect` and its three keys are required (`accessible_id` may be null); `text` is required for `set-text` and refused for other actions; `value` (a finite number) is required for `set-value` and refused for other actions. `set-value` without `--expect-json` is a usage error. Unknown or duplicate keys, wrong types, invalid UTF-8 or JSON, a top-level value that is not an object, and trailing data are usage errors (exit 2) before any D-Bus call; the error never quotes the input. After the scope checks the element's role, name and accessible id are read, the ancestors' terminal taint is applied as in `ax-find`, and any difference is `element_changed` with nothing sent.
 
 `delivery` on every `ax-action` answer, result or unavailable:
 
 | `delivery` | meaning |
 |---|---|
 | `not_sent` | nothing that can change the app was called (every unavailable answer, except `stale_element` raised by the call itself). Safe to retry |
-| `sent_unverified` | a call was made and its effect is unknown: no reply within 2 s (`ok: null`, `method: "dispatched"`) or the element vanished during the call (`stale_element`) |
-| `sent` | a call was made and the toolkit replied (`ok` true or false) |
+| `sent_unverified` | a call was made and its effect is unknown: no reply within 2 s (`ok: null`, `method: "dispatched"`), the element vanished during the call (`stale_element`), or (`ensure-*`, `set-value`) the read-back does not confirm the goal (`ok: null`, the real `method`, `error` says what the read-back showed, never a value) |
+| `sent` | a call was made and the toolkit replied (`ok` true or false); for `ensure-*` and `set-value` the read-back also confirms the goal |
+
+`ensure-*` results always carry `already` (true: the element was already in the goal state, `method: "none"`, nothing sent); other actions never do. `post` adds `expanded` (when the element is expandable or reports expanded / collapsed) and `selected` (when it is selectable) on every action.
 
 `unavailable` reasons:
 
@@ -275,6 +293,9 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 | `no_action` | no click-like action (`candidates` lists the element's actions) or no focus support |
 | `not_editable` | `set_text` on something that is not editable text |
 | `element_changed` | `--expect-json`: the element at the ref no longer has that role, name or accessible id |
+| `unsupported_action` | `ensure-*`, `scroll-to` or `set-value` has no supported way on this element (wrong kind of element, no fitting action or interface, read-only value) |
+| `requires_input` | the goal needs pointer or keyboard input: `ensure-expanded` / `ensure-collapsed` on a Qt combo box outside X11 (its popup is a native window) |
+| `value_out_of_range` | `set-value` outside `MinimumValue..=MaximumValue`; `range` gives them. Never clamped |
 | `screen_reader_active` | (in `ax-enable`/`ax-restore` as `reason`) a screen reader runs, nothing was changed |
 
 ## Behavior
@@ -294,6 +315,18 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 **Frame classification.** X11: SCREEN coordinates are used as global only when the frame lines up with the bridge's window (or client) rect; a toolkit scale the X server does not know (`GDK_SCALE`, `QT_SCALE_FACTOR`) makes them disagree, and the result is `window_only`. Non-X11: the frame's SCREEN extents are compared with the bridge's window rect (and client rect when given) within 2 px: `global_frame` (= decorated rect), `global_client` (= client rect, or inside the decorated rect with plausible border/title-bar gaps and not at the origin), `client_local` (at 0,0 with the client size, or the window size for undecorated windows). Only a unique offset counts; else `unknown` and `coords: "window_only"`.
 
 **Actions.** Each action re-resolves the ref and checks the scope first: same unique bus, same peer pid as at `find`, and a Parent chain (at most 64 steps) that reaches the scoped window. `click`: first of `click`, `press`, `activate`, `jump`, `toggle`, `ShowMenu`, `open` (case-insensitive, by that priority; Qt menu-bar items expose only `ShowMenu`). `focus`: `Component.GrabFocus`. A reply that does not come within 2 s (a modal dialog opened by the action blocks it) is `{"ok": null, "method": "dispatched"}`. `set_text`: `EditableText.SetTextContents`, fallback `DeleteText` + `InsertText` (length in bytes); if the insert fails, the old text is put back when it was readable and the failure is reported in `error`.
+
+**State-changing actions.** A pure planner (`plan::plan`) picks the step from the element's role, states, action names, interfaces, its parent's Selection interface, the toolkit and the session; it is table-tested without a bus.
+
+| `--action` | goal | how |
+|---|---|---|
+| `ensure-checked` / `ensure-unchecked` | `checked` set / not set (`indeterminate` counts as not checked) | checkable state or a check box, radio button, toggle button, check or radio menu item role; one click-like `DoAction` (`action:<name>`). Unchecking a checked radio button or radio menu item is `unsupported_action` |
+| `ensure-expanded` / `ensure-collapsed` | `expanded` set / not set | `expandable` or reports `expanded` / `collapsed`; an `expand` / `collapse` / `toggle` action, else a click-like one. A Qt combo box off X11 is `requires_input` |
+| `ensure-selected` | `selected` set | `selectable`; `Selection.SelectChild` on the parent when the parent (inside the window) has Selection (`select_child`; the index from `GetIndexInParent` is re-checked with the parent's `GetChildAtIndex` first, a mismatch is `stale_element`, nothing sent), else a click-like `DoAction` |
+| `scroll-to` | scrolled into view | `Component.ScrollTo(ANYWHERE)` (`scroll_to`), always sent |
+| `set-value` | `Value.CurrentValue` = the value | Value interface, not `read_only`; outside `MinimumValue..=MaximumValue` is `value_out_of_range` (unknown range when min >= max: sent as is); a `CurrentValue` property write (`set_current_value`) |
+
+The current state is read first; an `ensure-*` already in its goal sends nothing. After a sent `ensure-*` or `set-value` the state is read back for up to 1.5 s (GTK 3 runs actions from an idle handler, after the reply); `set-value` is verified when `|read - requested| <= max(MinimumIncrement / 2, 1e-9 * max(1, |requested|))`. A D-Bus error reply to one of these calls while the element still exists (an app without `ScrollTo`, a refused write) is `ok: false`, `delivery: "sent"`; error texts are generic and never quote a value or the app's error message.
 
 **No runtime tools.** Everything is raw zbus calls with 2 s timeouts. No `busctl`, `gsettings` or `gdbus`. No atspi-connection: its `p2p` enumeration aborts on one AppArmor-confined peer.
 
@@ -325,7 +358,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 scripts/integration-test.sh   # live test: needs dbus-run-session, at-spi2-core, Xvfb, python3-gi + GTK3
 ```
 
-The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, identity fields (`unique` true for a single button, false for two twins, null when truncated; `accessible_id` from ATK), `--expect-json` match and mismatch with `delivery`, `--window-ref` used, ignored for a bogus ref, and still naming the window after a title change, `--skeleton` (containers only, `child_count`), `--root-ref` (descendants only, relative depth, `unique` null, `out_of_scope` for another window's scope, `stale_element` for a gone ref), `--deadline-ms` polling until a button that appears 1 s after start shows up, stale refs after the app exits, and `IsEnabled` restored exactly once.
+The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, identity fields (`unique` true for a single button, false for two twins, null when truncated; `accessible_id` from ATK), `--expect-json` match and mismatch with `delivery`, `--window-ref` used, ignored for a bogus ref, and still naming the window after a title change, `--skeleton` (containers only, `child_count`), `--root-ref` (descendants only, relative depth, `unique` null, `out_of_scope` for another window's scope, `stale_element` for a gone ref), `--deadline-ms` polling until a button that appears 1 s after start shows up, `ensure-checked` / `ensure-unchecked` on a check button, `ensure-expanded` / `ensure-collapsed` on an expander, `ensure-selected` on a list row (through `SelectChild`), the `already` no-op, `unsupported_action` refusals, `set-value` on a scale with read-back and `value_out_of_range`, `scroll-to` (GTK 3 answers false: no ScrollTo support), stale refs after the app exits, and `IsEnabled` restored exactly once.
 
 ## License
 

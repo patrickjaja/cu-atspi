@@ -263,6 +263,7 @@ fn live_enable_find_act_restore() {
 
     identity_expect_window_ref(&fixture, &hint, &result);
     deadline_skeleton_root(&hint, &result);
+    ensure_scroll_set_value(&fixture, &hint);
     wait_for_late_button();
 
     // Stale after the app quits.
@@ -327,6 +328,7 @@ fn act(
         scope: scope.into(),
         action,
         expect,
+        x11: true,
     })
     .expect("act")
 }
@@ -546,6 +548,166 @@ fn deadline_skeleton_root(hint: &WindowHint, result: &FindResult) {
     if quick.truncated {
         assert!(quick.elements.iter().all(|e| e.unique.is_none()));
     }
+}
+
+fn ok_result(o: Outcome<cu_atspi::ActionResult>) -> cu_atspi::ActionResult {
+    match o {
+        Outcome::Ok(r) => r,
+        Outcome::Unavailable(u) => panic!("unavailable: {u:?}"),
+    }
+}
+
+fn refused(o: Outcome<cu_atspi::ActionResult>) -> (Reason, cu_atspi::Unavailable) {
+    match o {
+        Outcome::Unavailable(u) => (u.unavailable, u),
+        Outcome::Ok(r) => panic!("expected unavailable, got {r:?}"),
+    }
+}
+
+/// action.ensure, action.scroll_to, action.set_value.
+fn ensure_scroll_set_value(fixture: &Fixture, hint: &WindowHint) {
+    use cu_atspi::plan::Goal;
+    let r = find(&FindRequest {
+        window: hint.clone(),
+        ..Default::default()
+    });
+    let scope = r.scope.as_str();
+    let ensure = |e: &Element, goal: Goal| act(e, scope, Action::Ensure(goal), Some(expect_of(e)));
+
+    // Check box: sent once, then already there.
+    let agree = by_name(&r, "Agree");
+    let on = ok_result(ensure(agree, Goal::Checked));
+    assert_eq!(
+        (on.ok, on.already, on.delivery),
+        (Some(true), Some(false), Delivery::Sent),
+        "{on:?}"
+    );
+    assert_eq!(on.action, "ensure_checked");
+    assert!(on.method.starts_with("action:"), "{on:?}");
+    assert_eq!(on.post.as_ref().and_then(|p| p.checked), Some(true));
+    fixture.expect("AGREE:True", Duration::from_secs(5));
+    let again = ok_result(ensure(agree, Goal::Checked));
+    assert_eq!(
+        (
+            again.ok,
+            again.already,
+            again.delivery,
+            again.method.as_str()
+        ),
+        (Some(true), Some(true), Delivery::NotSent, "none")
+    );
+    let off = ok_result(ensure(agree, Goal::Unchecked));
+    assert_eq!((off.ok, off.delivery), (Some(true), Delivery::Sent));
+    assert_eq!(off.post.as_ref().and_then(|p| p.checked), Some(false));
+    fixture.expect("AGREE:False", Duration::from_secs(5));
+
+    // Expander.
+    let more = by_name(&r, "More options");
+    let open = ok_result(ensure(more, Goal::Expanded));
+    assert_eq!(
+        (open.ok, open.delivery),
+        (Some(true), Delivery::Sent),
+        "{open:?}"
+    );
+    assert_eq!(open.post.as_ref().and_then(|p| p.expanded), Some(true));
+    fixture.expect("EXPANDED:True", Duration::from_secs(5));
+    assert_eq!(ok_result(ensure(more, Goal::Expanded)).already, Some(true));
+    let shut = ok_result(ensure(more, Goal::Collapsed));
+    assert_eq!(
+        (shut.ok, shut.delivery),
+        (Some(true), Delivery::Sent),
+        "{shut:?}"
+    );
+    assert_eq!(shut.post.as_ref().and_then(|p| p.expanded), Some(false));
+    fixture.expect("EXPANDED:False", Duration::from_secs(5));
+
+    // List row: Selection.SelectChild on the list.
+    let row_b = by_name(&r, "Row B");
+    let picked = ok_result(ensure(row_b, Goal::Selected));
+    assert_eq!(
+        (picked.ok, picked.delivery),
+        (Some(true), Delivery::Sent),
+        "{picked:?}"
+    );
+    assert_eq!(picked.post.as_ref().and_then(|p| p.selected), Some(true));
+    eprintln!("ensure-selected method: {}", picked.method);
+    fixture.expect("SELECTED:Row B", Duration::from_secs(5));
+    assert_eq!(ok_result(ensure(row_b, Goal::Selected)).already, Some(true));
+
+    // Planner refusals send nothing.
+    let press = by_name(&r, "Press me");
+    for goal in [Goal::Checked, Goal::Expanded, Goal::Selected] {
+        let (reason, u) = refused(ensure(press, goal));
+        assert_eq!(reason, Reason::UnsupportedAction, "{goal:?}");
+        assert_eq!(u.delivery, Some(Delivery::NotSent));
+    }
+
+    // Slider: set-value, read back, range refusal.
+    let volume = by_name(&r, "Volume");
+    assert_eq!(volume.value.as_deref(), Some("10"));
+    let set = ok_result(act(
+        volume,
+        scope,
+        Action::SetValue(42.0),
+        Some(expect_of(volume)),
+    ));
+    assert_eq!(
+        (
+            set.ok,
+            set.delivery,
+            set.method.as_str(),
+            set.action.as_str()
+        ),
+        (Some(true), Delivery::Sent, "set_current_value", "set_value"),
+        "{set:?}"
+    );
+    assert_eq!(
+        set.post.as_ref().and_then(|p| p.value.as_deref()),
+        Some("42")
+    );
+    assert_eq!(set.already, None);
+    fixture.expect("VALUE:42", Duration::from_secs(5));
+    let (reason, u) = refused(act(
+        volume,
+        scope,
+        Action::SetValue(1000.0),
+        Some(expect_of(volume)),
+    ));
+    assert_eq!(reason, Reason::ValueOutOfRange);
+    assert_eq!(u.delivery, Some(Delivery::NotSent));
+    let range = u.range.expect("range");
+    assert_eq!((range.min, range.max), (0.0, 100.0));
+    let (reason, _) = refused(act(
+        press,
+        scope,
+        Action::SetValue(1.0),
+        Some(expect_of(press)),
+    ));
+    assert_eq!(reason, Reason::UnsupportedAction);
+
+    // scroll-to: always sent; GTK 3 may answer false (no ScrollTo support).
+    let hidden = find(&FindRequest {
+        window: hint.clone(),
+        include_hidden: true,
+        title_contains: Some("Bottom row".into()),
+        ..Default::default()
+    });
+    let bottom = by_name(&hidden, "Bottom row");
+    let scrolled = ok_result(act(
+        bottom,
+        scope,
+        Action::ScrollTo,
+        Some(expect_of(bottom)),
+    ));
+    assert_eq!(scrolled.action, "scroll_to");
+    assert_eq!(scrolled.method, "scroll_to");
+    assert_eq!(scrolled.delivery, Delivery::Sent, "{scrolled:?}");
+    assert!(scrolled.ok.is_some());
+    eprintln!("scroll-to answered ok={:?}", scrolled.ok);
+
+    // The combo box is listed; ensure-* on it is planned, not asserted here
+    // (an open GTK popup would grab the X server for the rest of the test).
+    assert!(r.elements.iter().any(|e| e.role == "combo box"));
 }
 
 /// A fresh fixture: poll with --deadline-ms until the late button shows up.

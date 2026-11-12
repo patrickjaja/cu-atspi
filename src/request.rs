@@ -6,6 +6,7 @@ use std::io::Read;
 
 use serde::{Deserialize, Deserializer};
 
+use crate::plan::Goal;
 use crate::types::{Action, Expect};
 
 /// Feature names this build implements (`ax-features`, `doctor.atspi.features`).
@@ -21,6 +22,9 @@ pub const FEATURES: &[&str] = &[
     "find.deadline",
     "find.root",
     "find.skeleton",
+    "action.ensure",
+    "action.scroll_to",
+    "action.set_value",
 ];
 
 /// The static feature list of this build.
@@ -62,11 +66,29 @@ pub enum ActionKind {
     Click,
     Focus,
     SetText,
+    EnsureChecked,
+    EnsureUnchecked,
+    EnsureExpanded,
+    EnsureCollapsed,
+    EnsureSelected,
+    ScrollTo,
+    /// Needs `--expect-json` (the number travels in it).
+    SetValue,
 }
 
 impl ActionKind {
-    pub const ALL: &'static [ActionKind] =
-        &[ActionKind::Click, ActionKind::Focus, ActionKind::SetText];
+    pub const ALL: &'static [ActionKind] = &[
+        ActionKind::Click,
+        ActionKind::Focus,
+        ActionKind::SetText,
+        ActionKind::EnsureChecked,
+        ActionKind::EnsureUnchecked,
+        ActionKind::EnsureExpanded,
+        ActionKind::EnsureCollapsed,
+        ActionKind::EnsureSelected,
+        ActionKind::ScrollTo,
+        ActionKind::SetValue,
+    ];
 
     /// The `--action` spelling.
     pub fn arg(self) -> &'static str {
@@ -74,7 +96,29 @@ impl ActionKind {
             ActionKind::Click => "click",
             ActionKind::Focus => "focus",
             ActionKind::SetText => "set-text",
+            ActionKind::EnsureChecked => "ensure-checked",
+            ActionKind::EnsureUnchecked => "ensure-unchecked",
+            ActionKind::EnsureExpanded => "ensure-expanded",
+            ActionKind::EnsureCollapsed => "ensure-collapsed",
+            ActionKind::EnsureSelected => "ensure-selected",
+            ActionKind::ScrollTo => "scroll-to",
+            ActionKind::SetValue => "set-value",
         }
+    }
+
+    /// The action for kinds that take no input (`None` for set-text / set-value).
+    fn plain(self) -> Option<Action> {
+        Some(match self {
+            ActionKind::Click => Action::Click,
+            ActionKind::Focus => Action::Focus,
+            ActionKind::EnsureChecked => Action::Ensure(Goal::Checked),
+            ActionKind::EnsureUnchecked => Action::Ensure(Goal::Unchecked),
+            ActionKind::EnsureExpanded => Action::Ensure(Goal::Expanded),
+            ActionKind::EnsureCollapsed => Action::Ensure(Goal::Collapsed),
+            ActionKind::EnsureSelected => Action::Ensure(Goal::Selected),
+            ActionKind::ScrollTo => Action::ScrollTo,
+            ActionKind::SetText | ActionKind::SetValue => return None,
+        })
     }
 
     pub fn parse(value: &str) -> Option<ActionKind> {
@@ -96,6 +140,9 @@ pub struct ActionRequest {
     /// `--expect-json`: the element must still have this role, name and
     /// accessible id, else `element_changed` and nothing is sent.
     pub expect: Option<Expect>,
+    /// The bridge runs on an X11 session (else Wayland). Only the planner
+    /// reads it: a Qt combo box popup is refused as `requires_input` off X11.
+    pub x11: bool,
 }
 
 fn read_all(mut stdin: impl Read) -> Result<Vec<u8>, RequestError> {
@@ -106,20 +153,25 @@ fn read_all(mut stdin: impl Read) -> Result<Vec<u8>, RequestError> {
     Ok(bytes)
 }
 
-/// The action for `kind`, reading stdin only when the action needs it:
-/// `set-text` takes the whole stdin as UTF-8, untrimmed; other actions
-/// ignore stdin. The text is never echoed in an error.
+/// The action for `kind` without `--expect-json`, reading stdin only when
+/// the action needs it: `set-text` takes the whole stdin as UTF-8,
+/// untrimmed; `set-value` is refused (it needs `--expect-json`); other
+/// actions ignore stdin. The text is never echoed in an error.
 pub fn action_from_stdin(kind: ActionKind, stdin: impl Read) -> Result<Action, RequestError> {
-    Ok(match kind {
-        ActionKind::Click => Action::Click,
-        ActionKind::Focus => Action::Focus,
+    if let Some(action) = kind.plain() {
+        return Ok(action);
+    }
+    match kind {
         ActionKind::SetText => {
             let bytes = read_all(stdin)?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| RequestError::Usage("stdin text is not valid UTF-8".into()))?;
-            Action::SetText(text)
+            Ok(Action::SetText(text))
         }
-    })
+        _ => Err(RequestError::Usage(
+            "set-value needs --expect-json (the value travels in it)".into(),
+        )),
+    }
 }
 
 fn usage(msg: &str) -> RequestError {
@@ -163,9 +215,9 @@ struct ExpectInput {
 /// The `--expect-json` stdin: exactly one UTF-8 JSON object, whitespace
 /// around it allowed. `expect` with `role`, `name`, `accessible_id` is
 /// required; `text` is required for `set-text` and refused otherwise;
-/// `value` is refused (no action of this build takes a number). Unknown or
-/// duplicate keys, wrong types and trailing data are usage errors. Error
-/// messages never quote the input.
+/// `value` (a finite number) is required for `set-value` and refused
+/// otherwise. Unknown or duplicate keys, wrong types and trailing data are
+/// usage errors. Error messages never quote the input.
 pub fn parse_expect_json(kind: ActionKind, bytes: &[u8]) -> Result<(Action, Expect), RequestError> {
     const BAD: &str = "--expect-json: stdin must be one JSON object \
         {\"expect\":{\"role\",\"name\",\"accessible_id\"}} with the keys the action needs";
@@ -182,23 +234,30 @@ pub fn parse_expect_json(kind: ActionKind, bytes: &[u8]) -> Result<(Action, Expe
     }
     // Then types, unknown and duplicate keys (a Value keeps only the last duplicate).
     let input: ExpectInput = serde_json::from_str(text).map_err(|_| usage(BAD))?;
-    if input.value.is_some() {
+    if kind != ActionKind::SetText && input.text.is_some() {
         return Err(usage(
-            "--expect-json: \"value\" is not allowed for this action",
+            "--expect-json: \"text\" is only allowed for set-text",
         ));
     }
-    let action = match (kind, input.text) {
-        (ActionKind::SetText, Some(t)) => Action::SetText(t),
-        (ActionKind::SetText, None) => {
-            return Err(usage("--expect-json: \"text\" is required for set-text"));
-        }
-        (_, Some(_)) => {
-            return Err(usage(
-                "--expect-json: \"text\" is only allowed for set-text",
-            ));
-        }
-        (ActionKind::Click, None) => Action::Click,
-        (ActionKind::Focus, None) => Action::Focus,
+    if kind != ActionKind::SetValue && input.value.is_some() {
+        return Err(usage(
+            "--expect-json: \"value\" is only allowed for set-value",
+        ));
+    }
+    let action = match kind.plain() {
+        Some(action) => action,
+        None if kind == ActionKind::SetText => match input.text {
+            Some(t) => Action::SetText(t),
+            None => return Err(usage("--expect-json: \"text\" is required for set-text")),
+        },
+        None => match input.value {
+            Some(v) if v.is_finite() => Action::SetValue(v),
+            _ => {
+                return Err(usage(
+                    "--expect-json: a finite \"value\" is required for set-value",
+                ));
+            }
+        },
     };
     let e = input.expect;
     Ok((
@@ -343,6 +402,68 @@ mod tests {
     }
 
     #[test]
+    fn new_actions_and_their_stdin() {
+        assert_eq!(
+            action_from_stdin(ActionKind::EnsureChecked, Boom).unwrap(),
+            Action::Ensure(Goal::Checked)
+        );
+        assert_eq!(
+            action_from_stdin(ActionKind::EnsureSelected, Boom).unwrap(),
+            Action::Ensure(Goal::Selected)
+        );
+        assert_eq!(
+            action_from_stdin(ActionKind::ScrollTo, Boom).unwrap(),
+            Action::ScrollTo
+        );
+        // set-value only with --expect-json, and without reading stdin.
+        assert!(
+            action_from_stdin(ActionKind::SetValue, Boom)
+                .unwrap_err()
+                .is_usage()
+        );
+        let e = r#""expect":{"role":"slider","name":"Volume","accessible_id":null}"#;
+        let (a, _) = parse_expect_json(
+            ActionKind::SetValue,
+            format!("{{{e},\"value\":42.5}}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(a, Action::SetValue(42.5));
+        let (a, _) = parse_expect_json(
+            ActionKind::SetValue,
+            format!("{{{e},\"value\":-3}}").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(a, Action::SetValue(-3.0));
+        for bad in [
+            format!("{{{e}}}"),
+            format!("{{{e},\"value\":\"42\"}}"),
+            format!("{{{e},\"value\":null}}"),
+            format!("{{{e},\"value\":1e999}}"),
+            format!("{{{e},\"value\":1,\"text\":\"1\"}}"),
+        ] {
+            assert!(
+                parse_expect_json(ActionKind::SetValue, bad.as_bytes())
+                    .unwrap_err()
+                    .is_usage(),
+                "{bad}"
+            );
+        }
+        for kind in [
+            ActionKind::EnsureChecked,
+            ActionKind::ScrollTo,
+            ActionKind::Click,
+        ] {
+            assert!(
+                parse_expect_json(kind, format!("{{{e},\"value\":1}}").as_bytes())
+                    .unwrap_err()
+                    .is_usage()
+            );
+            let (a, _) = parse_expect_json(kind, format!("{{{e}}}").as_bytes()).unwrap();
+            assert_eq!(Some(a), kind.plain());
+        }
+    }
+
+    #[test]
     fn action_input_switches_on_expect_json() {
         let (a, e) = action_input(ActionKind::SetText, false, "raw {".as_bytes()).unwrap();
         assert_eq!(a, Action::SetText("raw {".into()));
@@ -386,12 +507,20 @@ mod tests {
             "find.deadline",
             "find.root",
             "find.skeleton",
+            "action.ensure",
+            "action.scroll_to",
+            "action.set_value",
         ];
         assert_eq!(features(), &want);
         let v: serde_json::Value = serde_json::from_str(&features_json()).unwrap();
         assert_eq!(v, serde_json::json!({ "ax_features": want }));
-        // action.expect only together with find.identity.
-        assert!(!features().contains(&"action.expect") || features().contains(&"find.identity"));
+        // action.expect only together with find.identity; the new actions
+        // only together with action.expect.
+        let has = |f: &str| features().contains(&f);
+        assert!(!has("action.expect") || has("find.identity"));
+        for f in ["action.ensure", "action.scroll_to", "action.set_value"] {
+            assert!(!has(f) || has("action.expect"), "{f}");
+        }
     }
 
     #[test]
@@ -401,7 +530,22 @@ mod tests {
         }
         assert_eq!(ActionKind::parse("set_text"), None);
         assert_eq!(ActionKind::parse("Click"), None);
-        assert_eq!(ActionKind::names(), vec!["click", "focus", "set-text"]);
+        assert_eq!(
+            ActionKind::names(),
+            vec![
+                "click",
+                "focus",
+                "set-text",
+                "ensure-checked",
+                "ensure-unchecked",
+                "ensure-expanded",
+                "ensure-collapsed",
+                "ensure-selected",
+                "scroll-to",
+                "set-value"
+            ]
+        );
+        assert_eq!(ActionKind::parse("scroll_to"), None);
     }
 
     #[test]

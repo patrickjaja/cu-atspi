@@ -31,6 +31,7 @@ pub(crate) const TEXT: &str = "org.a11y.atspi.Text";
 pub(crate) const EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 pub(crate) const VALUE: &str = "org.a11y.atspi.Value";
 pub(crate) const APPLICATION: &str = "org.a11y.atspi.Application";
+pub(crate) const SELECTION: &str = "org.a11y.atspi.Selection";
 
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -420,6 +421,18 @@ pub(crate) async fn acc_prop<R: TryFrom<OwnedValue>>(
 ) -> Result<R, CallError> {
     let _permit = ax.permit().await;
     get_prop(&ax.conn, &obj.bus, &obj.path, iface, name).await
+}
+
+/// Write a property of an a11y object (`org.freedesktop.DBus.Properties.Set`).
+pub(crate) async fn acc_set_prop(
+    ax: &Ax,
+    obj: &ObjRef,
+    iface: &str,
+    name: &str,
+    value: Value<'_>,
+) -> Result<(), CallError> {
+    let _permit = ax.permit().await;
+    set_prop(&ax.conn, &obj.bus, &obj.path, iface, name, value).await
 }
 
 /// `Accessible.Parent` (a `(so)` reference).
