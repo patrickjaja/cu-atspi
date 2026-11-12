@@ -209,7 +209,9 @@ impl<T> Outcome<T> {
 }
 
 /// `doctor.atspi`. Never fails; `error` says why a probe could not answer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `Default` carries this build's `features`, so a bridge-side fallback
+/// (`..Default::default()`) still reports them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AtspiDoctor {
     /// `org.a11y.Bus` is running or activatable on the session bus.
     pub bus: bool,
@@ -225,6 +227,27 @@ pub struct AtspiDoctor {
     pub restored_stale_lease: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The `ax-features` list of this build (same as [`crate::features`]).
+    #[serde(default = "feature_strings")]
+    pub features: Vec<String>,
+}
+
+fn feature_strings() -> Vec<String> {
+    crate::features().iter().map(|f| (*f).to_string()).collect()
+}
+
+impl Default for AtspiDoctor {
+    fn default() -> Self {
+        AtspiDoctor {
+            bus: false,
+            is_enabled: false,
+            screen_reader: false,
+            lease_holders: None,
+            restored_stale_lease: false,
+            error: None,
+            features: feature_strings(),
+        }
+    }
 }
 
 /// `ax-enable --holder-pid <pid>`. Always pair with `ax-restore --holder-pid <pid>`.

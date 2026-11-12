@@ -35,7 +35,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --all-features --locked -- -D warnings
 
   build:
     name: build + test (${{ matrix.target }})
@@ -64,7 +66,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: cargo test
-        run: cargo test --locked --target ${{ matrix.target }}
+        run: cargo test --all-features --locked --target ${{ matrix.target }}
 
   live-atspi:
     name: live AT-SPI test (private dbus session + Xvfb + GTK3)

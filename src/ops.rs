@@ -16,6 +16,7 @@ use crate::bus::{
 use crate::edit::{EditOps, set_text_with};
 use crate::frame::{FrameMapping, classify_frame};
 use crate::lease::{self, LeaseError, LeaseStore, StatusOps};
+use crate::request::ActionRequest;
 use crate::roles::{States, ax_role, role_from_u32, role_name, state};
 use crate::scope::{Scope, ScopeCheck, reaches_window, same_bus};
 use crate::types::*;
@@ -1144,6 +1145,12 @@ impl EditOps for AxEdit<'_> {
         )
         .await
     }
+}
+
+/// [`action`] for a request a bridge built with [`crate::cli::AxActionFlags`]
+/// or [`crate::action_from_stdin`].
+pub async fn act(req: &ActionRequest) -> Result<Outcome<ActionResult>> {
+    action(&req.element_ref, &req.action, &req.scope).await
 }
 
 /// Act on an element `ref` from [`find`], inside the `scope` string that

@@ -19,6 +19,8 @@ pub async fn restore(holder_pid: u32) -> Result<Outcome<RestoreResult>>;
 pub async fn find(req: &FindRequest) -> Result<Outcome<FindResult>>;
 pub async fn action(element_ref: &str, action: &Action, scope: &str) -> Result<Outcome<ActionResult>>;
 
+pub async fn act(req: &ActionRequest) -> Result<Outcome<ActionResult>>;  // action() for a parsed request
+
 // blocking (x11, wlroots): same functions in cu_atspi::blocking.
 // Each call runs on its own thread with a current-thread tokio runtime,
 // so it is also safe to call from inside a runtime.
@@ -27,6 +29,11 @@ pub fn blocking::enable(holder_pid: u32) -> Result<Outcome<EnableResult>>;
 pub fn blocking::restore(holder_pid: u32) -> Result<Outcome<RestoreResult>>;
 pub fn blocking::find(req: &FindRequest) -> Result<Outcome<FindResult>>;
 pub fn blocking::action(element_ref: &str, action: &Action, scope: &str) -> Result<Outcome<ActionResult>>;
+pub fn blocking::act(req: &ActionRequest) -> Result<Outcome<ActionResult>>;
+
+// No D-Bus, no session:
+pub fn features() -> &'static [&'static str];  // the `ax-features` list of this build
+pub fn features_json() -> String;              // {"ax_features":[...]}
 ```
 
 - `Ok(Outcome::Ok(v))`: print `v`, exit 0.
@@ -67,6 +74,41 @@ Bridges read the text for `SetText` from stdin, never from argv (argv is visible
 
 Deadlines: `find` 10 s, `action` 8 s, `enable`/`restore` 8 s, `doctor` 5 s (whole operation). Real D-Bus concurrency is bounded by a 32-permit semaphore per operation.
 
+### Shared CLI flags (cargo feature `clap`)
+
+```toml
+cu-atspi = { git = "...", rev = "...", features = ["clap"] }
+```
+
+`cu_atspi::cli` has the clap `Args` structs for the flags every bridge shares. A bridge flattens them and keeps its own window selector:
+
+```rust
+#[derive(clap::Subcommand)]
+enum Command {
+    AxFind {
+        #[arg(long)]
+        window: String,                              // bridge-specific
+        #[command(flatten)]
+        ax: cu_atspi::cli::AxFindFlags,
+    },
+    AxAction {
+        #[command(flatten)]
+        ax: cu_atspi::cli::AxActionFlags,
+    },
+    AxFeatures,
+}
+
+// ax-find: resolve --window to a WindowHint from the bridge's own window list, then
+let out = cu_atspi::blocking::find(&ax.request(hint))?;
+// ax-action: stdin is read (or not) by the crate; RequestError::Usage exits 2, Io exits 1
+let req = ax.request(std::io::stdin().lock())?;
+let out = cu_atspi::blocking::act(&req)?;
+// ax-features: no D-Bus, no session, no flags
+println!("{}", cu_atspi::features_json());
+```
+
+`--action` values are parsed by the crate (`ActionKind`); an unknown value is a clap usage error (exit 2).
+
 ### Bridge CLI surface
 
 All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
@@ -76,7 +118,17 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 <bridge> ax-restore --holder-pid <pid>
 <bridge> ax-find    --window <id> [--role R] [--title-contains T] [--all] [--include-hidden] [--max-nodes N] [--max-depth N]
 <bridge> ax-action  --scope <scope> --ref <ref> --action click|focus|set-text      # set-text: text on stdin
+<bridge> ax-features                                                               # {"ax_features":[...]}
 ```
+
+`ax-features` lists what this build implements; `doctor.atspi.features` carries the same list. Current list:
+
+| feature | gates |
+|---|---|
+| `find.v1` | `ax-find` with the flags above and the baseline output |
+| `action.click` | `ax-action --action click` |
+| `action.focus` | `ax-action --action focus` |
+| `action.set_text` | `ax-action --action set-text`, text on stdin |
 
 The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in place of `--window`. Unavailable results print JSON and exit 0; bad usage (including invalid UTF-8 on the set-text stdin) exits 2.
 
@@ -85,10 +137,10 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 `doctor.atspi` (never fails, never activates the a11y bus):
 
 ```json
-{"bus": true, "is_enabled": false, "screen_reader": false}
-{"bus": true, "is_enabled": true, "screen_reader": false, "lease_holders": 2}
-{"bus": true, "is_enabled": false, "screen_reader": false, "lease_holders": 0, "restored_stale_lease": true}
-{"bus": false, "is_enabled": false, "screen_reader": false, "error": "session bus: ..."}
+{"bus": true, "is_enabled": false, "screen_reader": false, "features": ["find.v1", "..."]}
+{"bus": true, "is_enabled": true, "screen_reader": false, "lease_holders": 2, "features": ["..."]}
+{"bus": true, "is_enabled": false, "screen_reader": false, "lease_holders": 0, "restored_stale_lease": true, "features": ["..."]}
+{"bus": false, "is_enabled": false, "screen_reader": false, "error": "session bus: ...", "features": ["..."]}
 ```
 
 `ax-enable --holder-pid <pid>`:
@@ -218,7 +270,7 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 ## Development
 
 ```bash
-cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features
 cargo build --release --target x86_64-unknown-linux-musl
 scripts/integration-test.sh   # live test: needs dbus-run-session, at-spi2-core, Xvfb, python3-gi + GTK3
 ```

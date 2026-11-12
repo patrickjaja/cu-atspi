@@ -11,22 +11,29 @@
 //! exit 0); only unexpected runtime failures are `Err` (exit 1).
 
 mod bus;
+#[cfg(feature = "clap")]
+pub mod cli;
 mod edit;
 pub mod frame;
 pub mod guard;
 mod lease;
 mod ops;
+mod request;
 pub mod roles;
 mod scope;
 mod types;
 pub mod walk;
 pub mod window;
 
-pub use ops::{action, doctor, enable, find, restore};
+pub use ops::{act, action, doctor, enable, find, restore};
+pub use request::{
+    ActionKind, ActionRequest, FEATURES, RequestError, action_from_stdin, features, features_json,
+};
 pub use types::*;
 
 /// Synchronous wrappers for bridges without a tokio runtime.
 pub mod blocking {
+    use crate::request::ActionRequest;
     use crate::types::*;
 
     fn run<T, F>(make: impl FnOnce() -> F + Send) -> Result<T>
@@ -74,6 +81,10 @@ pub mod blocking {
         scope: &str,
     ) -> Result<Outcome<ActionResult>> {
         run(|| crate::action(element_ref, action, scope))?
+    }
+
+    pub fn act(req: &ActionRequest) -> Result<Outcome<ActionResult>> {
+        run(|| crate::act(req))?
     }
 }
 
@@ -181,7 +192,17 @@ mod json_tests {
         };
         assert_eq!(
             serde_json::to_value(&d).unwrap(),
-            json!({"bus": true, "is_enabled": false, "screen_reader": false})
+            json!({"bus": true, "is_enabled": false, "screen_reader": false,
+                   "features": features()})
+        );
+        // Also on the error path (a bridge-side timeout builds it from Default).
+        let e = AtspiDoctor {
+            error: Some("timed out".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap()["features"],
+            json!(features())
         );
         let e = EnableResult {
             previous: false,
