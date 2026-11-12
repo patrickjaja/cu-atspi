@@ -63,9 +63,17 @@ pub struct FindRequest {
     pub include_hidden: bool,           // also walk elements that are not `showing`
     pub max_nodes: Option<usize>,       // default 300, max 2000
     pub max_depth: Option<u32>,         // default 32, max 64
+    pub window_ref: Option<String>,     // --window-ref: `window.ref` of an earlier find
 }
 
 pub enum Action { Click, Focus, SetText(String) }
+
+pub struct ActionRequest {
+    pub element_ref: String,
+    pub scope: String,
+    pub action: Action,
+    pub expect: Option<Expect>,         // --expect-json: { role, name, accessible_id }
+}
 ```
 
 Bridges read the text for `SetText` from stdin, never from argv (argv is visible in `ps`).
@@ -117,7 +125,9 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 <bridge> ax-enable  --holder-pid <pid>
 <bridge> ax-restore --holder-pid <pid>
 <bridge> ax-find    --window <id> [--role R] [--title-contains T] [--all] [--include-hidden] [--max-nodes N] [--max-depth N]
-<bridge> ax-action  --scope <scope> --ref <ref> --action click|focus|set-text      # set-text: text on stdin
+                    [--window-ref REF]
+<bridge> ax-action  --scope <scope> --ref <ref> --action click|focus|set-text [--expect-json]
+                    # set-text: text on stdin; with --expect-json stdin is one JSON object
 <bridge> ax-features                                                               # {"ax_features":[...]}
 ```
 
@@ -129,6 +139,9 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 | `action.click` | `ax-action --action click` |
 | `action.focus` | `ax-action --action focus` |
 | `action.set_text` | `ax-action --action set-text`, text on stdin |
+| `find.identity` | element fields `accessible_id`, `depth`, `parent_index`, `path`, `unique` |
+| `action.expect` | `ax-action --expect-json`; `delivery` on every `ax-action` answer; reason `element_changed` |
+| `find.window_ref` | `ax-find --window-ref <ref>`; result key `window_ref_used` |
 
 The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in place of `--window`. Unavailable results print JSON and exit 0; bad usage (including invalid UTF-8 on the set-text stdin) exits 2.
 
@@ -178,13 +191,16 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
     {"index": 1, "ref": ":1.42/org/a11y/atspi/accessible/2", "role": "push button",
      "ax_role": "AXButton", "name": "Save", "actions": ["click"],
      "rect_window": {"x": 0, "y": 0, "width": 80, "height": 30},
-     "rect_screen": {"x": 100, "y": 50, "width": 80, "height": 30}},
+     "rect_screen": {"x": 100, "y": 50, "width": 80, "height": 30},
+     "accessible_id": "save", "depth": 1, "parent_index": null, "path": [0], "unique": null},
     {"index": 3, "ref": ":1.42/org/a11y/atspi/accessible/4", "role": "entry",
      "ax_role": "AXTextField", "name": "Name", "states": ["focused", "editable"],
-     "actions": ["activate"], "value": "draft"},
+     "actions": ["activate"], "value": "draft",
+     "accessible_id": null, "depth": 2, "parent_index": null, "path": [1, 0], "unique": null},
     {"index": 4, "ref": ":1.42/org/a11y/atspi/accessible/5", "role": "password text",
      "ax_role": "AXSecureTextField", "name": "Password", "states": ["editable"],
-     "value_redacted": true}
+     "value_redacted": true,
+     "accessible_id": null, "depth": 2, "parent_index": null, "path": [1, 1], "unique": null}
   ],
   "truncated": true,
   "truncated_reason": "nodes",
@@ -202,16 +218,39 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 - `truncated_reason`: `nodes`, `depth` or `deadline` (5 s); absent when not truncated.
 - `matched_by`: `pid`, `app_id` or `name`. `app_id`/`name` while the hint carried a pid means no accessible app had that pid (Flatpak proxy, helper process); treat it with suspicion.
 - `scope`: opaque, pass unchanged to `ax-action --scope`.
+- `window.ref`: the window's `<bus name><object path>`; pass it to a later `ax-find --window-ref` of the same window.
+- `accessible_id`: `Accessible.AccessibleId` (the toolkit's developer id); null when missing or empty, and for descendants of a terminal.
+- `depth`: levels below the walk root (a direct child of the window frame is 1). `path`: child positions from the walk root down (`path.len() == depth`), as the walk read them; a layout hint, never identity.
+- `parent_index`: the `index` of the nearest listed ancestor, null when none is listed.
+- `unique`: no other walked node has the same `role`, `name` and `accessible_id` (as printed, after redaction). Counted over every node the walk read, listed or not (including nodes the visibility clip dropped; non-`showing` subtrees only with `include_hidden`). null when the result is `truncated`, or when a node of the walk could not be read (a twin may have been missed).
+- `window_ref_used` (only with `--window-ref`): the app is matched as without the flag; then the ref is the window when it is on that app's bus, a direct child of its root, not `defunct` and `showing`. Otherwise the flag is ignored (`false`) and the window is chosen by title as usual.
 
 `ax-action`:
 
 ```json
-{"ok": true, "action": "click", "method": "action:click", "post": {"focused": false}}
-{"ok": null, "action": "click", "method": "dispatched"}
-{"ok": false, "action": "set_text", "method": "delete_insert", "error": "InsertText failed; the previous text was put back", "post": {"focused": true, "value": "old"}}
-{"ok": true, "action": "set_text", "method": "set_text_contents", "post": {"focused": true, "value": "hello"}}
-{"ok": true, "action": "focus", "method": "grab_focus", "post": {"focused": true, "checked": false}}
+{"ok": true, "action": "click", "method": "action:click", "post": {"focused": false}, "delivery": "sent"}
+{"ok": null, "action": "click", "method": "dispatched", "delivery": "sent_unverified"}
+{"ok": false, "action": "set_text", "method": "delete_insert", "error": "InsertText failed; the previous text was put back", "post": {"focused": true, "value": "old"}, "delivery": "sent"}
+{"ok": true, "action": "set_text", "method": "set_text_contents", "post": {"focused": true, "value": "hello"}, "delivery": "sent"}
+{"ok": true, "action": "focus", "method": "grab_focus", "post": {"focused": true, "checked": false}, "delivery": "sent"}
+{"unavailable": "element_changed", "hint": "...", "delivery": "not_sent"}
 ```
+
+`--expect-json`: stdin is exactly one UTF-8 JSON object (whitespace around it allowed), replacing the raw `set-text` stdin:
+
+```json
+{"expect": {"role": "check box", "name": "Word wrap", "accessible_id": "wrap-toggle"}, "text": "only for set-text"}
+```
+
+`expect` and its three keys are required (`accessible_id` may be null); `text` is required for `set-text` and refused for other actions; `value` is refused. Unknown or duplicate keys, wrong types, invalid UTF-8 or JSON, a top-level value that is not an object, and trailing data are usage errors (exit 2) before any D-Bus call; the error never quotes the input. After the scope checks the element's role, name and accessible id are read, the ancestors' terminal taint is applied as in `ax-find`, and any difference is `element_changed` with nothing sent.
+
+`delivery` on every `ax-action` answer, result or unavailable:
+
+| `delivery` | meaning |
+|---|---|
+| `not_sent` | nothing that can change the app was called (every unavailable answer, except `stale_element` raised by the call itself). Safe to retry |
+| `sent_unverified` | a call was made and its effect is unknown: no reply within 2 s (`ok: null`, `method: "dispatched"`) or the element vanished during the call (`stale_element`) |
+| `sent` | a call was made and the toolkit replied (`ok` true or false) |
 
 `unavailable` reasons:
 
@@ -225,6 +264,7 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 | `out_of_scope` | the ref is not inside the window of the `scope` (other bus, or its Parent chain does not reach the window within 64 steps) |
 | `no_action` | no click-like action (`candidates` lists the element's actions) or no focus support |
 | `not_editable` | `set_text` on something that is not editable text |
+| `element_changed` | `--expect-json`: the element at the ref no longer has that role, name or accessible id |
 | `screen_reader_active` | (in `ax-enable`/`ax-restore` as `reason`) a screen reader runs, nothing was changed |
 
 ## Behavior
@@ -239,7 +279,7 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 
 **Walk.** BFS from the window frame, 16 nodes in flight, subtrees of non-`showing` nodes skipped unless `include_hidden`. Interactive = has an action, is editable, focusable or selectable. A role filter replaces the interactive filter.
 
-**Redaction.** `password text` roles and editable fields labelled like a secret (password, passphrase, PIN, token, API key) never have their text read: `value_redacted: true`. `terminal` roles: name only. The taint is inherited: descendants of a secret are redacted, descendants of a terminal lose value and name. `set_text` never reads the old text of a secret (so it cannot roll back there). Values are capped at 200 characters. Text for `set_text` comes from the caller and is never echoed.
+**Redaction.** `password text` roles and editable fields labelled like a secret (password, passphrase, PIN, token, API key) never have their text read: `value_redacted: true`. `terminal` roles: name only. The taint is inherited: descendants of a secret are redacted, descendants of a terminal lose value and name. `set_text` never reads the old text of a secret (so it cannot roll back there). `ax-action` takes the taint from the outermost password-text or terminal ancestor below the window, as the walk does. Values are capped at 200 characters. Text for `set_text` comes from the caller and is never echoed.
 
 **Frame classification.** X11: SCREEN coordinates are used as global only when the frame lines up with the bridge's window (or client) rect; a toolkit scale the X server does not know (`GDK_SCALE`, `QT_SCALE_FACTOR`) makes them disagree, and the result is `window_only`. Non-X11: the frame's SCREEN extents are compared with the bridge's window rect (and client rect when given) within 2 px: `global_frame` (= decorated rect), `global_client` (= client rect, or inside the decorated rect with plausible border/title-bar gaps and not at the origin), `client_local` (at 0,0 with the client size, or the window size for undecorated windows). Only a unique offset counts; else `unknown` and `coords: "window_only"`.
 
@@ -275,7 +315,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 scripts/integration-test.sh   # live test: needs dbus-run-session, at-spi2-core, Xvfb, python3-gi + GTK3
 ```
 
-The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, stale refs after the app exits, and `IsEnabled` restored exactly once.
+The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, identity fields (`unique` true for a single button, false for two twins, null when truncated; `accessible_id` from ATK), `--expect-json` match and mismatch with `delivery`, `--window-ref` used, ignored for a bogus ref, and still naming the window after a title change, stale refs after the app exits, and `IsEnabled` restored exactly once.
 
 ## License
 

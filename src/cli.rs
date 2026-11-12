@@ -16,7 +16,7 @@
 
 use std::io::Read;
 
-use crate::request::{ActionKind, ActionRequest, RequestError, action_from_stdin};
+use crate::request::{ActionKind, ActionRequest, RequestError, action_input};
 use crate::types::{FindRequest, WindowHint};
 
 /// `ax-find` flags other than the window selector.
@@ -40,6 +40,9 @@ pub struct AxFindFlags {
     /// Depth budget (default 32, clamped to 1..=64).
     #[arg(long)]
     pub max_depth: Option<u32>,
+    /// `window.ref` of an earlier ax-find of this window (feature `find.window_ref`).
+    #[arg(long)]
+    pub window_ref: Option<String>,
 }
 
 impl AxFindFlags {
@@ -53,6 +56,7 @@ impl AxFindFlags {
             include_hidden: self.include_hidden,
             max_nodes: self.max_nodes,
             max_depth: self.max_depth,
+            window_ref: self.window_ref.clone(),
         }
     }
 }
@@ -78,16 +82,22 @@ pub struct AxActionFlags {
     /// The action (`click`, `focus`, `set-text`).
     #[arg(long, value_parser = parse_action_kind)]
     pub action: ActionKind,
+    /// stdin is one JSON object `{"expect":{role,name,accessible_id},"text"?}`
+    /// (feature `action.expect`).
+    #[arg(long)]
+    pub expect_json: bool,
 }
 
 impl AxActionFlags {
     /// The full request, reading stdin when the action needs it. A
     /// [`RequestError::Usage`] exits 2, [`RequestError::Io`] exits 1.
     pub fn request(&self, stdin: impl Read) -> Result<ActionRequest, RequestError> {
+        let (action, expect) = action_input(self.action, self.expect_json, stdin)?;
         Ok(ActionRequest {
             element_ref: self.element_ref.clone(),
             scope: self.scope.clone(),
-            action: action_from_stdin(self.action, stdin)?,
+            action,
+            expect,
         })
     }
 }
@@ -158,7 +168,22 @@ mod tests {
                 include_hidden: true,
                 max_nodes: Some(50),
                 max_depth: Some(7),
+                window_ref: None,
             }
+        );
+        let Cmd::AxFind { ax, .. } = parse(&[
+            "ax-find",
+            "--window",
+            "1",
+            "--window-ref",
+            ":1.4/org/a11y/atspi/accessible/1",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            ax.request(WindowHint::default()).window_ref.as_deref(),
+            Some(":1.4/org/a11y/atspi/accessible/1")
         );
         let Cmd::AxFind { ax, .. } = parse(&["ax-find", "--window", "1"]).unwrap() else {
             panic!()
@@ -197,6 +222,34 @@ mod tests {
             panic!()
         };
         assert_eq!(ax.request(&b"ignored"[..]).unwrap().action, Action::Click);
+        assert_eq!(ax.request(&b"ignored"[..]).unwrap().expect, None);
+    }
+
+    #[test]
+    fn expect_json_flag_switches_stdin_to_json() {
+        let Cmd::AxAction { ax } = parse(&[
+            "ax-action",
+            "--scope",
+            "s",
+            "--ref",
+            "r",
+            "--action",
+            "set-text",
+            "--expect-json",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        let req = ax
+            .request(
+                r#"{"expect":{"role":"entry","name":"Name","accessible_id":null},"text":"hi"}"#
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(req.action, Action::SetText("hi".into()));
+        assert_eq!(req.expect.unwrap().name, "Name");
+        // Raw text is a usage error under --expect-json.
+        assert!(ax.request("hi".as_bytes()).unwrap_err().is_usage());
     }
 
     #[test]

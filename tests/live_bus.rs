@@ -7,7 +7,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use cu_atspi::{Action, Coords, FindRequest, Outcome, Reason, WindowHint, blocking};
+use cu_atspi::{
+    Action, ActionRequest, Coords, Delivery, Element, Expect, FindRequest, FindResult, Outcome,
+    Reason, WindowHint, blocking,
+};
 
 struct Fixture {
     child: Child,
@@ -258,12 +261,22 @@ fn live_enable_find_act_restore() {
     let r = blocking::action(&result.window.element_ref, &Action::Focus, &scope).unwrap();
     assert_ne!(r.reason(), Some(Reason::OutOfScope));
 
+    identity_expect_window_ref(&fixture, &hint, &result);
+
     // Stale after the app quits.
     let stale_ref = button.element_ref.clone();
     drop(fixture);
     std::thread::sleep(Duration::from_millis(300));
     let stale = blocking::action(&stale_ref, &Action::Click, &scope).unwrap();
     assert_eq!(stale.reason(), Some(Reason::StaleElement));
+    let Outcome::Unavailable(u) = stale else {
+        unreachable!()
+    };
+    assert_eq!(
+        u.delivery,
+        Some(Delivery::NotSent),
+        "checked before sending"
+    );
 
     // Lease: A leaves first, B still holds it.
     let left = blocking::restore(me).unwrap().ok().unwrap();
@@ -284,6 +297,158 @@ fn live_enable_find_act_restore() {
     assert!(!nothing.restored);
     assert_eq!(nothing.reason.as_deref(), Some("nothing_to_restore"));
     assert!(!blocking::doctor().is_enabled);
+}
+
+fn by_name<'a>(r: &'a FindResult, name: &str) -> &'a Element {
+    r.elements
+        .iter()
+        .find(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} not listed"))
+}
+
+fn expect_of(e: &Element) -> Expect {
+    Expect {
+        role: e.role.clone(),
+        name: e.name.clone(),
+        accessible_id: e.accessible_id.clone(),
+    }
+}
+
+fn act(
+    e: &Element,
+    scope: &str,
+    action: Action,
+    expect: Option<Expect>,
+) -> Outcome<cu_atspi::ActionResult> {
+    blocking::act(&ActionRequest {
+        element_ref: e.element_ref.clone(),
+        scope: scope.into(),
+        action,
+        expect,
+    })
+    .expect("act")
+}
+
+/// find.identity, action.expect, delivery, find.window_ref.
+fn identity_expect_window_ref(fixture: &Fixture, hint: &WindowHint, result: &FindResult) {
+    // Identity fields on every element.
+    let indices: Vec<u32> = result.elements.iter().map(|e| e.index).collect();
+    for e in &result.elements {
+        assert!(e.depth >= 1, "{e:?}");
+        assert_eq!(e.path.len(), e.depth as usize, "{e:?}");
+        if let Some(p) = e.parent_index {
+            assert!(p < e.index && indices.contains(&p), "{e:?}");
+        }
+        assert!(e.unique.is_some(), "whole-window walk: {e:?}");
+    }
+    let press = by_name(result, "Press me");
+    assert_eq!(press.unique, Some(true));
+    if let Some(id) = press.accessible_id.as_deref() {
+        assert_eq!(id, "press-me");
+    }
+    let twins: Vec<&Element> = result
+        .elements
+        .iter()
+        .filter(|e| e.name == "Twin")
+        .collect();
+    assert_eq!(twins.len(), 2);
+    assert!(twins.iter().all(|t| t.unique == Some(false)));
+    // Truncated walks never claim uniqueness.
+    let tiny = find(&FindRequest {
+        window: hint.clone(),
+        max_nodes: Some(4),
+        ..Default::default()
+    });
+    assert!(tiny.truncated);
+    assert!(tiny.elements.iter().all(|e| e.unique.is_none()));
+
+    // --expect-json: a match acts and reports delivery; a mismatch sends nothing.
+    let scope = result.scope.as_str();
+    let ok = act(press, scope, Action::Click, Some(expect_of(press)))
+        .ok()
+        .expect("click with expect");
+    assert_eq!(ok.ok, Some(true));
+    assert_eq!(ok.delivery, Delivery::Sent);
+    fixture.expect("CLICKED", Duration::from_secs(5));
+    for wrong in [
+        Expect {
+            name: "Press you".into(),
+            ..expect_of(press)
+        },
+        Expect {
+            role: "check box".into(),
+            ..expect_of(press)
+        },
+        Expect {
+            accessible_id: Some("other-id".into()),
+            ..expect_of(press)
+        },
+    ] {
+        let Outcome::Unavailable(u) = act(press, scope, Action::Click, Some(wrong)) else {
+            panic!("mismatch must not act")
+        };
+        assert_eq!(u.unavailable, Reason::ElementChanged);
+        assert_eq!(u.delivery, Some(Delivery::NotSent));
+    }
+    // The twin's ref, the other twin's expectation: same role/name/id, so it
+    // matches (expect is not identity proof; `unique` is).
+    let crossed = act(twins[0], scope, Action::Focus, Some(expect_of(twins[1])));
+    assert!(crossed.ok().is_some());
+    // Without --expect-json the result still carries delivery.
+    let plain = act(press, scope, Action::Focus, None).ok().unwrap();
+    assert_eq!(plain.delivery, Delivery::Sent);
+    let Outcome::Unavailable(u) = act(press, "v1|:1.1|/x|1", Action::Click, None) else {
+        panic!()
+    };
+    assert_eq!(u.delivery, Some(Delivery::NotSent));
+
+    // --window-ref: used when it is a showing toplevel of the matched app.
+    let with_ref = find(&FindRequest {
+        window: hint.clone(),
+        window_ref: Some(result.window.element_ref.clone()),
+        ..Default::default()
+    });
+    assert_eq!(with_ref.window_ref_used, Some(true));
+    assert_eq!(with_ref.window.element_ref, result.window.element_ref);
+    assert_eq!(with_ref.scope, result.scope);
+    for bogus in [
+        "garbage".to_string(),
+        by_name(result, "Press me").element_ref.clone(),
+        format!(
+            "{}/org/a11y/atspi/accessible/987654",
+            result.scope.split('|').nth(1).unwrap()
+        ),
+    ] {
+        let r = find(&FindRequest {
+            window: hint.clone(),
+            window_ref: Some(bogus.clone()),
+            ..Default::default()
+        });
+        assert_eq!(r.window_ref_used, Some(false), "{bogus}");
+        assert_eq!(r.window.element_ref, result.window.element_ref);
+    }
+    assert_eq!(
+        find(&FindRequest {
+            window: hint.clone(),
+            ..Default::default()
+        })
+        .window_ref_used,
+        None
+    );
+    // Title change: the window ref still names the window.
+    let rename = by_name(result, "Rename window");
+    act(rename, scope, Action::Click, Some(expect_of(rename)))
+        .ok()
+        .unwrap();
+    fixture.expect("RENAMED", Duration::from_secs(5));
+    let renamed = find(&FindRequest {
+        window: hint.clone(),
+        window_ref: Some(result.window.element_ref.clone()),
+        ..Default::default()
+    });
+    assert_eq!(renamed.window_ref_used, Some(true));
+    assert_eq!(renamed.window.title, "cu-atspi fixture (renamed)");
+    assert_eq!(renamed.scope, result.scope);
 }
 
 #[test]

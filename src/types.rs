@@ -89,6 +89,10 @@ pub struct FindRequest {
     pub max_nodes: Option<usize>,
     /// Depth budget for the walk. Default 32, clamped to 1..=64.
     pub max_depth: Option<u32>,
+    /// `--window-ref`: the `window.ref` of an earlier find of this window.
+    /// Used instead of the title-based window choice only when it is a
+    /// showing, non-defunct toplevel of the matched app; else ignored.
+    pub window_ref: Option<String>,
 }
 
 /// An action on an element `ref` returned by [`crate::find`].
@@ -101,6 +105,37 @@ pub enum Action {
     /// `EditableText.SetTextContents`, falling back to delete + insert.
     /// The text comes from the caller (bridges read it from stdin, never argv).
     SetText(String),
+}
+
+/// `--expect-json`: what `ax-find` printed for the element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expect {
+    pub role: String,
+    pub name: String,
+    pub accessible_id: Option<String>,
+}
+
+/// Whether a call that can change the app was made (`ax-action`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// Nothing that can change the app was called. Safe to retry.
+    NotSent,
+    /// A call was made and its effect is unknown (no reply, element gone,
+    /// or a read-back that does not confirm the goal). Do not repeat blindly.
+    SentUnverified,
+    /// A call was made and the toolkit replied.
+    Sent,
+}
+
+impl Delivery {
+    /// For a result: a reply (`ok` true or false) is `sent`, no reply is `sent_unverified`.
+    pub fn of_reply(ok: Option<bool>) -> Delivery {
+        match ok {
+            Some(_) => Delivery::Sent,
+            None => Delivery::SentUnverified,
+        }
+    }
 }
 
 impl Action {
@@ -137,6 +172,8 @@ pub enum Reason {
     NotEditable,
     /// A screen reader is running; the accessibility switch was left alone.
     ScreenReaderActive,
+    /// `--expect-json` did not match the element at the ref.
+    ElementChanged,
 }
 
 impl Reason {
@@ -151,6 +188,7 @@ impl Reason {
             Reason::NoAction => "no_action",
             Reason::NotEditable => "not_editable",
             Reason::ScreenReaderActive => "screen_reader_active",
+            Reason::ElementChanged => "element_changed",
         }
     }
 }
@@ -162,6 +200,9 @@ pub struct Unavailable {
     /// Candidate window titles for `ambiguous_window`; element action names for `no_action`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<String>,
+    /// Set on every `ax-action` answer; absent on the other commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
 }
 
 impl Unavailable {
@@ -170,11 +211,17 @@ impl Unavailable {
             unavailable: reason,
             hint: hint.into(),
             candidates: Vec::new(),
+            delivery: None,
         }
     }
 
     pub fn with_candidates(mut self, candidates: Vec<String>) -> Self {
         self.candidates = candidates;
+        self
+    }
+
+    pub fn with_delivery(mut self, delivery: Delivery) -> Self {
+        self.delivery = Some(delivery);
         self
     }
 }
@@ -376,6 +423,24 @@ pub struct Element {
     /// Global logical px; only when `coords == "screen"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect_screen: Option<Rect>,
+    /// `Accessible.AccessibleId`; null when missing or empty, or redacted
+    /// (descendant of a terminal).
+    #[serde(default)]
+    pub accessible_id: Option<String>,
+    /// Levels below the walk root (a direct child of the window frame is 1).
+    #[serde(default)]
+    pub depth: u32,
+    /// `index` of the nearest ancestor that is also listed; null when none is.
+    #[serde(default)]
+    pub parent_index: Option<u32>,
+    /// Child positions from the walk root down (`path.len() == depth`).
+    /// Layout hint only, never identity.
+    #[serde(default)]
+    pub path: Vec<u32>,
+    /// No other walked node has the same role, name and accessible id; null
+    /// when the walk did not see the whole window.
+    #[serde(default)]
+    pub unique: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +457,9 @@ pub struct FindResult {
     pub truncated_reason: Option<TruncatedReason>,
     /// Nodes visited by the walk.
     pub total_seen: usize,
+    /// Present only when the request had `--window-ref`: whether it was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ref_used: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +488,8 @@ pub struct ActionResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post: Option<PostState>,
+    /// `sent` after a reply, `sent_unverified` without one.
+    pub delivery: Delivery,
 }
 
 /// A runtime failure (bridges exit 1). Missing pieces are [`Outcome::Unavailable`] instead.

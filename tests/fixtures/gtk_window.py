@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""GTK3 window for the live AT-SPI test. Prints READY, CLICKED, TEXT:<value>."""
+"""GTK3 window for the live AT-SPI test. Prints READY, CLICKED, TEXT:<value>,
+RENAMED, TWIN."""
 import sys
 
 import gi
@@ -13,7 +14,7 @@ def say(line):
 
 
 win = Gtk.Window(title="cu-atspi fixture")
-win.set_default_size(400, 300)
+win.set_default_size(500, 640)
 win.move(120, 80)
 win.connect("destroy", Gtk.main_quit)
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -21,7 +22,26 @@ win.add(box)
 
 button = Gtk.Button(label="Press me")
 button.connect("clicked", lambda *_: say("CLICKED"))
+# AccessibleId needs ATK >= 2.34; without it the id reads as null.
+if hasattr(button.get_accessible(), "set_accessible_id"):
+    button.get_accessible().set_accessible_id("press-me")
 box.pack_start(button, False, False, 0)
+
+# Two controls with the same role and name: neither is unique.
+for _ in range(2):
+    twin = Gtk.Button(label="Twin")
+    twin.connect("clicked", lambda *_: say("TWIN"))
+    box.pack_start(twin, False, False, 0)
+
+
+def rename(*_):
+    win.set_title("cu-atspi fixture (renamed)")
+    say("RENAMED")
+
+
+rename_button = Gtk.Button(label="Rename window")
+rename_button.connect("clicked", rename)
+box.pack_start(rename_button, False, False, 0)
 
 entry = Gtk.Entry()
 entry.set_text("initial")

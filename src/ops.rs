@@ -1,6 +1,6 @@
 //! The five operations: doctor, enable, restore, find, action.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use atspi_common::Role;
@@ -15,6 +15,9 @@ use crate::bus::{
 };
 use crate::edit::{EditOps, set_text_with};
 use crate::frame::{FrameMapping, classify_frame};
+use crate::identity::{
+    IdentityCounts, IdentityKey, accessible_id_in, expect_matches, nearest_listed,
+};
 use crate::lease::{self, LeaseError, LeaseStore, StatusOps};
 use crate::request::ActionRequest;
 use crate::roles::{States, ax_role, role_from_u32, role_name, state};
@@ -264,6 +267,13 @@ async fn read_name(ax: &Ax, obj: &ObjRef) -> String {
         .unwrap_or_default()
 }
 
+/// `Accessible.AccessibleId` (at-spi2-core >= 2.34); `None` when missing.
+async fn read_accessible_id(ax: &Ax, obj: &ObjRef) -> Option<String> {
+    bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "AccessibleId")
+        .await
+        .ok()
+}
+
 async fn read_description(ax: &Ax, obj: &ObjRef) -> String {
     bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Description")
         .await
@@ -350,15 +360,17 @@ struct NodeRead {
     ifaces: Ifaces,
     child_count: i32,
     description_read: bool,
+    accessible_id: Option<String>,
 }
 
 async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead> {
-    let (role, states, name, ifaces, child_count) = tokio::join!(
+    let (role, states, name, ifaces, child_count, accessible_id) = tokio::join!(
         read_role(ax, obj),
         read_states(ax, obj),
         read_name(ax, obj),
         read_ifaces(ax, obj),
         bus::acc_prop::<i32>(ax, obj, ACCESSIBLE, "ChildCount"),
+        read_accessible_id(ax, obj),
     );
     let states = states?;
     let role = role.unwrap_or(Role::Unknown);
@@ -392,6 +404,7 @@ async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead
         ifaces,
         child_count: child_count.unwrap_or(0).max(0),
         description_read: want_description,
+        accessible_id,
     })
 }
 
@@ -452,6 +465,8 @@ struct Located {
     window: ObjRef,
     title: String,
     extents: Option<Rect>,
+    /// `Some` when the request had `--window-ref`: whether it was used.
+    window_ref_used: Option<bool>,
 }
 
 async fn list_roots(ax: &Ax) -> Result<Outcome<Vec<ObjRef>>> {
@@ -616,7 +631,31 @@ async fn not_found_hint(a11y: &A11y) -> String {
     hint
 }
 
-async fn locate(a11y: &A11y, hint: &WindowHint) -> Result<Outcome<Located>> {
+/// `--window-ref` is used only when it is a showing, non-defunct direct
+/// child of the matched app's root on that app's bus.
+fn accept_window_ref(parent: &R2<ObjRef>, app_root: &ObjRef, states: &R2<States>) -> bool {
+    let child_of_root = matches!(parent, Ok(p) if p == app_root);
+    let live_and_showing = matches!(
+        states,
+        Ok(s) if !s.has(state::DEFUNCT) && s.has(state::SHOWING)
+    );
+    child_of_root && live_and_showing
+}
+
+/// The window `--window-ref` names, when it passes [`accept_window_ref`]
+/// for one of the matched apps.
+async fn window_from_ref(ax: &Ax, apps: &[AppRoot], window_ref: &str) -> Option<(usize, ObjRef)> {
+    let obj = ObjRef::parse(window_ref).filter(|r| !r.is_null())?;
+    let app_idx = apps.iter().position(|a| a.obj.bus == obj.bus)?;
+    let (parent, states) = tokio::join!(bus::acc_parent(ax, &obj), read_states(ax, &obj));
+    accept_window_ref(&parent, &apps[app_idx].obj, &states).then_some((app_idx, obj))
+}
+
+async fn locate(
+    a11y: &A11y,
+    hint: &WindowHint,
+    window_ref: Option<&str>,
+) -> Result<Outcome<Located>> {
     let ax = &a11y.conn;
     let roots = match list_roots(ax).await? {
         Outcome::Ok(r) => r,
@@ -629,6 +668,24 @@ async fn locate(a11y: &A11y, hint: &WindowHint) -> Result<Outcome<Located>> {
             not_found_hint(a11y).await,
         ));
     }
+    if let Some(window_ref) = window_ref
+        && let Some((app_idx, window)) = window_from_ref(ax, &apps, window_ref).await
+    {
+        let (title, extents) = tokio::join!(read_name(ax, &window), read_extents(ax, &window));
+        let app = apps
+            .into_iter()
+            .nth(app_idx)
+            .ok_or_else(|| err("app index"))?;
+        return Ok(Outcome::Ok(Located {
+            app,
+            matched_by,
+            window,
+            title,
+            extents,
+            window_ref_used: Some(true),
+        }));
+    }
+    let window_ref_used = window_ref.map(|_| false);
     let want_extents = hint.rect_screen_logical.is_some() || hint.x11;
     let per_app: Vec<(Vec<WindowRow>, usize)> = stream::iter(apps.iter().enumerate())
         .map(|(i, app)| app_windows(ax, i, app, want_extents))
@@ -675,6 +732,7 @@ async fn locate(a11y: &A11y, hint: &WindowHint) -> Result<Outcome<Located>> {
                 window: row.obj,
                 title: row.cand.title,
                 extents,
+                window_ref_used,
             }))
         }
         WindowChoice::Ambiguous(titles) => Ok(Outcome::Unavailable(
@@ -707,12 +765,17 @@ struct Hit {
     read: NodeRead,
     taint: Taint,
     clip: Option<Rect>,
+    depth: u32,
+    path: Vec<u32>,
+    /// Walk indices of the ancestors, root first.
+    ancestors: Vec<u32>,
 }
 
 struct WalkOutput {
     hits: Vec<Hit>,
     below_root: Vec<Role>,
     budget: Budget,
+    identities: IdentityCounts,
 }
 
 struct QItem {
@@ -721,6 +784,23 @@ struct QItem {
     taint: Taint,
     /// Visible area from the nearest scrolling ancestors (SCREEN extents).
     clip: Option<Rect>,
+    /// Child positions from the walk root.
+    path: Vec<u32>,
+    /// Walk indices of the ancestors, root first.
+    ancestors: Vec<u32>,
+}
+
+/// A node whose children the walk reads next.
+struct Expand {
+    obj: ObjRef,
+    index: u32,
+    depth: u32,
+    child_count: i32,
+    taint: Taint,
+    clip: Option<Rect>,
+    clips: bool,
+    path: Vec<u32>,
+    ancestors: Vec<u32>,
 }
 
 async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instant) -> WalkOutput {
@@ -735,10 +815,13 @@ async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instan
         depth: 0,
         taint: Taint::None,
         clip: None,
+        path: Vec::new(),
+        ancestors: Vec::new(),
     }]);
     let mut next_index: u32 = 0;
     let mut hits = Vec::new();
     let mut below_root = Vec::new();
+    let mut identities = IdentityCounts::default();
 
     while !queue.is_empty() {
         if Instant::now() >= deadline {
@@ -767,26 +850,44 @@ async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instan
             budget.deadline();
             break;
         };
-        let mut expand = Vec::new();
+        let mut expand: Vec<Expand> = Vec::new();
         for ((item, index), read) in batch.into_iter().zip(reads) {
-            let Ok(read) = read else { continue };
             let is_root = item.depth == 0;
+            let Ok(read) = read else {
+                if !is_root {
+                    identities.missed();
+                }
+                continue;
+            };
             let showing = read.facts.states.has(state::SHOWING);
             if !is_root {
                 below_root.push(read.facts.role());
             }
             let visible = req.include_hidden || showing;
+            if !is_root && visible {
+                identities.add(IdentityKey::of(
+                    role_name(read.facts.role()),
+                    &read.facts.name,
+                    read.accessible_id.as_deref(),
+                    item.taint,
+                ));
+            }
             let taint_below = child_taint(item.taint, &read.facts);
             if (is_root || visible) && budget.admit_children(item.depth, read.child_count) {
                 let clips = walk::is_clip_role(read.facts.role()) && read.ifaces.component;
-                expand.push((
-                    item.obj.clone(),
-                    item.depth,
-                    read.child_count,
-                    taint_below,
-                    item.clip,
+                let mut ancestors = item.ancestors.clone();
+                ancestors.push(index);
+                expand.push(Expand {
+                    obj: item.obj.clone(),
+                    index,
+                    depth: item.depth,
+                    child_count: read.child_count,
+                    taint: taint_below,
+                    clip: item.clip,
                     clips,
-                ));
+                    path: item.path.clone(),
+                    ancestors,
+                });
             }
             if !is_root
                 && visible
@@ -804,39 +905,43 @@ async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instan
                     read,
                     taint: item.taint,
                     clip: item.clip,
+                    depth: item.depth,
+                    path: item.path,
+                    ancestors: item.ancestors,
                 });
             }
         }
         let limit = budget.remaining().saturating_sub(queue.len());
-        let child_reads = futures_util::future::join_all(expand.iter().map(
-            |(obj, _, count, _, clip, clips)| async move {
-                let own = if *clips {
-                    read_extents(ax, obj).await
-                } else {
-                    None
-                };
-                (
-                    read_children(ax, obj, *count, limit).await,
-                    walk::child_clip(*clip, own),
-                )
-            },
-        ));
+        let child_reads = futures_util::future::join_all(expand.iter().map(|e| async move {
+            let own = if e.clips {
+                read_extents(ax, &e.obj).await
+            } else {
+                None
+            };
+            (
+                read_children(ax, &e.obj, e.child_count, limit).await,
+                walk::child_clip(e.clip, own),
+            )
+        }));
         let Ok(child_reads) = tokio::time::timeout_at(deadline, child_reads).await else {
             budget.deadline();
             break;
         };
-        for ((_, depth, _, taint, _, _), ((children, dropped), clip)) in
-            expand.iter().zip(child_reads)
-        {
+        for (e, ((children, dropped), clip)) in expand.into_iter().zip(child_reads) {
             if dropped {
                 budget.dropped_children();
             }
-            for child in children {
+            debug_assert!(e.ancestors.last() == Some(&e.index));
+            for (position, child) in children.into_iter().enumerate() {
+                let mut path = e.path.clone();
+                path.push(u32::try_from(position).unwrap_or(u32::MAX));
                 queue.push_back(QItem {
                     obj: child,
-                    depth: depth + 1,
-                    taint: *taint,
+                    depth: e.depth + 1,
+                    taint: e.taint,
                     clip,
+                    path,
+                    ancestors: e.ancestors.clone(),
                 });
             }
         }
@@ -845,6 +950,7 @@ async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instan
         hits,
         below_root,
         budget,
+        identities,
     }
 }
 
@@ -863,6 +969,32 @@ fn element_base(hit: &Hit) -> Element {
         value_redacted: value_policy_in(&hit.read.facts, hit.taint) == ValuePolicy::Redacted,
         rect_window: None,
         rect_screen: None,
+        accessible_id: accessible_id_in(hit.read.accessible_id.as_deref(), hit.taint),
+        depth: hit.depth,
+        parent_index: None,
+        path: hit.path.clone(),
+        unique: None,
+    }
+}
+
+/// Fill `parent_index` and `unique` once the listed set is final.
+fn link_identity(
+    elements: &mut [Element],
+    ancestors: &HashMap<u32, Vec<u32>>,
+    identities: &IdentityCounts,
+    whole_window: bool,
+) {
+    let listed: HashSet<u32> = elements.iter().map(|e| e.index).collect();
+    for el in elements.iter_mut() {
+        el.parent_index = ancestors
+            .get(&el.index)
+            .and_then(|a| nearest_listed(a, &listed));
+        let key = IdentityKey {
+            role: el.role.clone(),
+            name: el.name.clone(),
+            accessible_id: el.accessible_id.clone(),
+        };
+        el.unique = identities.unique(&key, whole_window);
     }
 }
 
@@ -922,7 +1054,7 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
     };
     let ax = &a11y.conn;
-    let located = match locate(&a11y, &req.window).await? {
+    let located = match locate(&a11y, &req.window, req.window_ref.as_deref()).await? {
         Outcome::Ok(l) => l,
         Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
     };
@@ -953,6 +1085,11 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
     let detail_end = end - Duration::from_millis(200);
     let frame = located.extents;
     let include_hidden = req.include_hidden;
+    let ancestors: HashMap<u32, Vec<u32>> = walked
+        .hits
+        .iter()
+        .map(|h| (h.index, h.ancestors.clone()))
+        .collect();
     let mut elements: Vec<Element> = stream::iter(walked.hits)
         .map(|hit| async move {
             let fallback = element_base(&hit);
@@ -973,6 +1110,12 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         .collect()
         .await;
     elements.sort_by_key(|e| e.index);
+    link_identity(
+        &mut elements,
+        &ancestors,
+        &walked.identities,
+        !walked.budget.truncated(),
+    );
 
     let scope = Scope {
         bus: located.window.bus.clone(),
@@ -1004,6 +1147,7 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         truncated: walked.budget.truncated(),
         truncated_reason: walked.budget.reason,
         total_seen: walked.budget.seen,
+        window_ref_used: located.window_ref_used,
     }))
 }
 
@@ -1029,6 +1173,39 @@ fn stale(hint: &str) -> Outcome<ActionResult> {
     )
 }
 
+/// The element vanished while or after a call that can change the app was
+/// made: its effect is unknown.
+fn stale_sent(hint: &str) -> Outcome<ActionResult> {
+    Outcome::Unavailable(
+        Unavailable::new(
+            Reason::StaleElement,
+            format!(
+                "{hint} The action may or may not have happened; check before repeating it. \
+                 Call app_ax_find again to get fresh elements."
+            ),
+        )
+        .with_delivery(Delivery::SentUnverified),
+    )
+}
+
+fn element_changed() -> Outcome<ActionResult> {
+    Outcome::unavailable(
+        Reason::ElementChanged,
+        "The element at this ref is no longer the one that was listed; list the window again.",
+    )
+}
+
+/// Every `ax-action` answer carries `delivery`; an unavailable answer that
+/// did not set one sent nothing.
+fn with_delivery(out: Outcome<ActionResult>) -> Outcome<ActionResult> {
+    match out {
+        Outcome::Unavailable(u) if u.delivery.is_none() => {
+            Outcome::Unavailable(u.with_delivery(Delivery::NotSent))
+        }
+        other => other,
+    }
+}
+
 fn out_of_scope() -> Outcome<ActionResult> {
     Outcome::unavailable(
         Reason::OutOfScope,
@@ -1048,12 +1225,11 @@ fn checkable(role: Role, states: &States) -> bool {
         )
 }
 
-/// Is this element (or an ancestor up to the window) a secret? Then its old
-/// text is never read and its value never returned.
-async fn ancestry_taint(ax: &Ax, obj: &ObjRef, window_path: &str, own: Taint) -> Taint {
-    if own != Taint::None {
-        return own;
-    }
+/// Taint inherited from the ancestors below the window (password text or
+/// terminal roles). The outermost tainted ancestor wins, as in the walk,
+/// where taint is sticky from the top.
+async fn ancestor_taint(ax: &Ax, obj: &ObjRef, window_path: &str) -> Taint {
+    let mut found = Taint::None;
     let mut cur = obj.clone();
     for _ in 0..crate::scope::MAX_PARENT_STEPS {
         if cur.path == window_path {
@@ -1066,13 +1242,13 @@ async fn ancestry_taint(ax: &Ax, obj: &ObjRef, window_path: &str, own: Taint) ->
             break;
         }
         match read_role(ax, &parent).await {
-            Ok(Role::PasswordText) => return Taint::Secret,
-            Ok(Role::Terminal) => return Taint::Terminal,
+            Ok(Role::PasswordText) => found = Taint::Secret,
+            Ok(Role::Terminal) => found = Taint::Terminal,
             _ => {}
         }
         cur = parent;
     }
-    Taint::None
+    found
 }
 
 async fn post_state(ax: &Ax, obj: &ObjRef, taint: Taint) -> Option<PostState> {
@@ -1148,9 +1324,15 @@ impl EditOps for AxEdit<'_> {
 }
 
 /// [`action`] for a request a bridge built with [`crate::cli::AxActionFlags`]
-/// or [`crate::action_from_stdin`].
+/// or [`crate::action_input`], including its `--expect-json` check.
 pub async fn act(req: &ActionRequest) -> Result<Outcome<ActionResult>> {
-    action(&req.element_ref, &req.action, &req.scope).await
+    action_checked(
+        &req.element_ref,
+        &req.action,
+        &req.scope,
+        req.expect.as_ref(),
+    )
+    .await
 }
 
 /// Act on an element `ref` from [`find`], inside the `scope` string that
@@ -1162,22 +1344,37 @@ pub async fn action(
     action: &Action,
     scope: &str,
 ) -> Result<Outcome<ActionResult>> {
+    action_checked(element_ref, action, scope, None).await
+}
+
+async fn action_checked(
+    element_ref: &str,
+    action: &Action,
+    scope: &str,
+    expect: Option<&Expect>,
+) -> Result<Outcome<ActionResult>> {
     let obj = ObjRef::parse(element_ref)
         .filter(|r| !r.is_null())
         .ok_or_else(|| err(format!("invalid element ref {element_ref:?}")))?;
     let scope = Scope::parse(scope).ok_or_else(|| err(format!("invalid scope {scope:?}")))?;
     if !same_bus(&scope, &obj) {
-        return Ok(out_of_scope());
+        return Ok(with_delivery(out_of_scope()));
     }
     deadline(
         ACTION_DEADLINE,
         "ax-action",
-        action_inner(obj, action, scope),
+        action_inner(obj, action, scope, expect),
     )
     .await
+    .map(with_delivery)
 }
 
-async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outcome<ActionResult>> {
+async fn action_inner(
+    obj: ObjRef,
+    action: &Action,
+    scope: Scope,
+    expect: Option<&Expect>,
+) -> Result<Outcome<ActionResult>> {
     let a11y = match bus::connect_a11y().await {
         Outcome::Ok(a) => a,
         Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
@@ -1186,12 +1383,13 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
     if bus::peer_pid(ax, &scope.bus).await != scope.pid {
         return Ok(stale("The app is gone or was restarted."));
     }
-    let (states, role, ifaces, name, description) = tokio::join!(
+    let (states, role, ifaces, name, description, accessible_id) = tokio::join!(
         read_states(ax, &obj),
         read_role(ax, &obj),
         read_ifaces(ax, &obj),
         read_name(ax, &obj),
-        read_description(ax, &obj)
+        read_description(ax, &obj),
+        read_accessible_id(ax, &obj)
     );
     let states = match states {
         Ok(s) => s,
@@ -1212,7 +1410,24 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
         ScopeCheck::Outside => return Ok(out_of_scope()),
         ScopeCheck::Gone => return Ok(stale("The element no longer exists.")),
     }
+    // An unreadable role is not "unknown" for the expectation: it fails it.
+    let role_read = role.as_ref().ok().copied();
     let role = role.unwrap_or(Role::Unknown);
+    let inherited = ancestor_taint(ax, &obj, &scope.window_path).await;
+    if let Some(expect) = expect {
+        let same = role_read.is_some_and(|r| {
+            expect_matches(
+                expect,
+                role_name(r),
+                &name,
+                accessible_id.as_deref(),
+                inherited,
+            )
+        });
+        if !same {
+            return Ok(element_changed());
+        }
+    }
     // Role (password/terminal) and the secret-label heuristic, like find.
     let own_taint = child_taint(
         Taint::None,
@@ -1227,7 +1442,13 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
             value_iface: ifaces.value,
         },
     );
-    let taint = ancestry_taint(ax, &obj, &scope.window_path, own_taint).await;
+    let taint = if inherited != Taint::None {
+        inherited
+    } else {
+        own_taint
+    };
+    let any_terminal = inherited == Taint::Terminal || own_taint == Taint::Terminal;
+    let any_taint = inherited != Taint::None || own_taint != Taint::None;
 
     let (ok, method, error): (Option<bool>, String, Option<String>) = match action {
         Action::Click => {
@@ -1256,7 +1477,7 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
                     None,
                 ),
                 Err(CallError::Timeout(_)) => (None, "dispatched".into(), None),
-                Err(CallError::Gone(_)) => return Ok(stale("The element disappeared.")),
+                Err(CallError::Gone(_)) => return Ok(stale_sent("The element disappeared.")),
                 Err(CallError::Other(m)) => return Err(err(format!("DoAction: {m}"))),
             }
         }
@@ -1270,7 +1491,7 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
             match bus::acc_call::<_, bool>(ax, &obj, COMPONENT, "GrabFocus", &()).await {
                 Ok(ok) => (Some(ok), "grab_focus".into(), None),
                 Err(CallError::Timeout(_)) => (None, "dispatched".into(), None),
-                Err(CallError::Gone(_)) => return Ok(stale("The element disappeared.")),
+                Err(CallError::Gone(_)) => return Ok(stale_sent("The element disappeared.")),
                 Err(CallError::Other(m)) => return Err(err(format!("GrabFocus: {m}"))),
             }
         }
@@ -1278,7 +1499,7 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
             let editable = ifaces.editable_text
                 && states.has(state::EDITABLE)
                 && !states.has(state::READ_ONLY)
-                && taint != Taint::Terminal;
+                && !any_terminal;
             if !editable {
                 return Ok(Outcome::unavailable(
                     Reason::NotEditable,
@@ -1286,9 +1507,9 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
                 ));
             }
             let edit = AxEdit { ax, obj: &obj };
-            match set_text_with(&edit, text, taint == Taint::None).await {
+            match set_text_with(&edit, text, !any_taint).await {
                 Ok(o) => (o.ok, o.method.to_string(), o.error),
-                Err(CallError::Gone(_)) => return Ok(stale("The element disappeared.")),
+                Err(CallError::Gone(_)) => return Ok(stale_sent("The element disappeared.")),
                 Err(e) => return Err(err(format!("set_text: {}", e.message()))),
             }
         }
@@ -1305,6 +1526,7 @@ async fn action_inner(obj: ObjRef, action: &Action, scope: Scope) -> Result<Outc
         method,
         error,
         post,
+        delivery: Delivery::of_reply(ok),
     }))
 }
 
@@ -1344,6 +1566,61 @@ mod tests {
             name: name.into(),
             pid,
         }
+    }
+
+    #[test]
+    fn window_ref_needs_root_parent_showing_and_live() {
+        let root = ObjRef {
+            bus: ":1.4".into(),
+            path: ROOT_PATH.into(),
+        };
+        let showing = Ok(States::from_bits(&[state::SHOWING]));
+        assert!(accept_window_ref(&Ok(root.clone()), &root, &showing));
+        let other_parent = Ok(ObjRef {
+            bus: ":1.4".into(),
+            path: "/org/a11y/atspi/accessible/9".into(),
+        });
+        assert!(!accept_window_ref(&other_parent, &root, &showing));
+        let other_bus = Ok(ObjRef {
+            bus: ":1.5".into(),
+            path: ROOT_PATH.into(),
+        });
+        assert!(!accept_window_ref(&other_bus, &root, &showing));
+        assert!(!accept_window_ref(
+            &Err(CallError::Gone("x".into())),
+            &root,
+            &showing
+        ));
+        assert!(!accept_window_ref(
+            &Ok(root.clone()),
+            &root,
+            &Ok(States::from_bits(&[]))
+        ));
+        assert!(!accept_window_ref(
+            &Ok(root.clone()),
+            &root,
+            &Ok(States::from_bits(&[state::SHOWING, state::DEFUNCT]))
+        ));
+        assert!(!accept_window_ref(
+            &Ok(root.clone()),
+            &root,
+            &Err(CallError::Timeout("t".into()))
+        ));
+    }
+
+    #[test]
+    fn delivery_on_every_action_answer() {
+        let d = |o: Outcome<ActionResult>| match with_delivery(o) {
+            Outcome::Unavailable(u) => u.delivery,
+            Outcome::Ok(r) => Some(r.delivery),
+        };
+        assert_eq!(d(out_of_scope()), Some(Delivery::NotSent));
+        assert_eq!(d(stale("x")), Some(Delivery::NotSent));
+        assert_eq!(d(element_changed()), Some(Delivery::NotSent));
+        assert_eq!(d(stale_sent("x")), Some(Delivery::SentUnverified));
+        assert_eq!(Delivery::of_reply(Some(true)), Delivery::Sent);
+        assert_eq!(Delivery::of_reply(Some(false)), Delivery::Sent);
+        assert_eq!(Delivery::of_reply(None), Delivery::SentUnverified);
     }
 
     #[test]

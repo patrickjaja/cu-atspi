@@ -16,6 +16,7 @@ pub mod cli;
 mod edit;
 pub mod frame;
 pub mod guard;
+pub mod identity;
 mod lease;
 mod ops;
 mod request;
@@ -27,7 +28,8 @@ pub mod window;
 
 pub use ops::{act, action, doctor, enable, find, restore};
 pub use request::{
-    ActionKind, ActionRequest, FEATURES, RequestError, action_from_stdin, features, features_json,
+    ActionKind, ActionRequest, FEATURES, RequestError, action_from_stdin, action_input, features,
+    features_json, parse_expect_json,
 };
 pub use types::*;
 
@@ -115,6 +117,7 @@ mod json_tests {
             (Reason::NoAction, "no_action"),
             (Reason::NotEditable, "not_editable"),
             (Reason::OutOfScope, "out_of_scope"),
+            (Reason::ElementChanged, "element_changed"),
         ] {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(s));
             assert_eq!(r.as_str(), s);
@@ -153,10 +156,16 @@ mod json_tests {
                 value_redacted: false,
                 rect_window: Some(Rect::new(10, 40, 80, 30)),
                 rect_screen: Some(Rect::new(110, 90, 80, 30)),
+                accessible_id: None,
+                depth: 3,
+                parent_index: Some(4),
+                path: vec![0, 2, 1],
+                unique: Some(true),
             }],
             truncated: false,
             truncated_reason: None,
             total_seen: 120,
+            window_ref_used: None,
         };
         let v = serde_json::to_value(Outcome::Ok(r)).unwrap();
         assert_eq!(v["coords"], "screen");
@@ -172,6 +181,13 @@ mod json_tests {
         assert!(e.get("value").is_none());
         assert!(e.get("value_redacted").is_none());
         assert!(e.get("states").is_none());
+        // find.identity: all five keys on every element, null included.
+        assert_eq!(e["accessible_id"], json!(null));
+        assert_eq!(e["depth"], 3);
+        assert_eq!(e["parent_index"], 4);
+        assert_eq!(e["path"], json!([0, 2, 1]));
+        assert_eq!(e["unique"], true);
+        assert!(v.get("window_ref_used").is_none());
         assert_eq!(
             serde_json::to_value(TruncatedReason::Deadline).unwrap(),
             "deadline"
@@ -221,10 +237,19 @@ mod json_tests {
             method: "dispatched".into(),
             error: None,
             post: None,
+            delivery: Delivery::SentUnverified,
         };
         assert_eq!(
             serde_json::to_value(a).unwrap(),
-            json!({"ok": null, "action": "click", "method": "dispatched"})
+            json!({"ok": null, "action": "click", "method": "dispatched",
+                   "delivery": "sent_unverified"})
+        );
+        let u: Outcome<ActionResult> = Outcome::Unavailable(
+            Unavailable::new(Reason::ElementChanged, "h").with_delivery(Delivery::NotSent),
+        );
+        assert_eq!(
+            serde_json::to_value(u).unwrap(),
+            json!({"unavailable": "element_changed", "hint": "h", "delivery": "not_sent"})
         );
     }
 
