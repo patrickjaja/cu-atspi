@@ -262,6 +262,8 @@ fn live_enable_find_act_restore() {
     assert_ne!(r.reason(), Some(Reason::OutOfScope));
 
     identity_expect_window_ref(&fixture, &hint, &result);
+    deadline_skeleton_root(&hint, &result);
+    wait_for_late_button();
 
     // Stale after the app quits.
     let stale_ref = button.element_ref.clone();
@@ -449,6 +451,139 @@ fn identity_expect_window_ref(fixture: &Fixture, hint: &WindowHint, result: &Fin
     assert_eq!(renamed.window_ref_used, Some(true));
     assert_eq!(renamed.window.title, "cu-atspi fixture (renamed)");
     assert_eq!(renamed.scope, result.scope);
+}
+
+/// find.skeleton and find.root.
+fn deadline_skeleton_root(hint: &WindowHint, result: &FindResult) {
+    let skeleton = find(&FindRequest {
+        window: hint.clone(),
+        skeleton: true,
+        ..Default::default()
+    });
+    assert!(!skeleton.elements.is_empty());
+    assert!(
+        skeleton.elements.iter().all(|e| e.child_count >= Some(1)),
+        "containers only"
+    );
+    assert!(result.elements.iter().all(|e| e.child_count.is_none()));
+    // The box that holds the buttons: the container whose subtree has "Press me".
+    let press = by_name(result, "Press me");
+    let container = skeleton
+        .elements
+        .iter()
+        .filter(|e| press.path.starts_with(&e.path) && e.path.len() < press.path.len())
+        .max_by_key(|e| e.depth)
+        .expect("a listed container above the button");
+
+    let rooted = find(&FindRequest {
+        window: hint.clone(),
+        root_ref: Some(container.element_ref.clone()),
+        root_scope: Some(result.scope.clone()),
+        ..Default::default()
+    });
+    assert_eq!(
+        rooted.root_ref.as_deref(),
+        Some(container.element_ref.as_str())
+    );
+    assert_eq!(rooted.scope, result.scope);
+    assert_eq!(rooted.window.element_ref, result.window.element_ref);
+    assert!(rooted.elements.iter().all(|e| e.unique.is_none()));
+    let inner = by_name(&rooted, "Press me");
+    assert_eq!(inner.element_ref, press.element_ref);
+    assert_eq!(
+        inner.depth as usize,
+        press.depth as usize - container.depth as usize
+    );
+    assert!(
+        !rooted
+            .elements
+            .iter()
+            .any(|e| e.element_ref == container.element_ref),
+        "the root is never listed"
+    );
+    // Combined with --skeleton and --max-depth.
+    let rooted_skeleton = find(&FindRequest {
+        window: hint.clone(),
+        root_ref: Some(result.window.element_ref.clone()),
+        root_scope: Some(result.scope.clone()),
+        skeleton: true,
+        max_depth: Some(1),
+        ..Default::default()
+    });
+    assert!(rooted_skeleton.elements.iter().all(|e| e.depth == 1));
+
+    // Another window path in the scope: out_of_scope. A gone element: stale.
+    let parts: Vec<&str> = result.scope.split('|').collect();
+    let other_window = format!(
+        "v1|{}|/org/a11y/atspi/accessible/9999|{}",
+        parts[1], parts[3]
+    );
+    let r = blocking::find(&FindRequest {
+        window: hint.clone(),
+        root_ref: Some(container.element_ref.clone()),
+        root_scope: Some(other_window),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(r.reason(), Some(Reason::OutOfScope));
+    let r = blocking::find(&FindRequest {
+        window: hint.clone(),
+        root_ref: Some(format!("{}/org/a11y/atspi/accessible/987654", parts[1])),
+        root_scope: Some(result.scope.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(r.reason(), Some(Reason::StaleElement));
+
+    // --deadline-ms: a short find still answers (maybe truncated: deadline).
+    let started = Instant::now();
+    let quick = find(&FindRequest {
+        window: hint.clone(),
+        deadline_ms: Some(100),
+        ..Default::default()
+    });
+    assert!(started.elapsed() < Duration::from_millis(2100 + 500));
+    if quick.truncated {
+        assert!(quick.elements.iter().all(|e| e.unique.is_none()));
+    }
+}
+
+/// A fresh fixture: poll with --deadline-ms until the late button shows up.
+fn wait_for_late_button() {
+    let fixture = Fixture::start();
+    let hint = WindowHint {
+        pid: Some(fixture.pid()),
+        title: Some("cu-atspi fixture".into()),
+        x11: true,
+        ..Default::default()
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut absent = 0;
+    loop {
+        let started = Instant::now();
+        let r = blocking::find(&FindRequest {
+            window: hint.clone(),
+            title_contains: Some("Late".into()),
+            deadline_ms: Some(300),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(2300 + 500),
+            "{:?}",
+            started.elapsed()
+        );
+        if let Outcome::Ok(r) = r
+            && r.elements.iter().any(|e| e.name == "Late button")
+        {
+            break;
+        }
+        absent += 1;
+        assert!(Instant::now() < end, "late button never appeared");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(absent >= 1, "the button appears 1 s after READY");
+    fixture.expect("LATE", Duration::from_secs(1));
 }
 
 #[test]

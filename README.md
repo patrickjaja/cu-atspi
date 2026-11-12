@@ -64,6 +64,10 @@ pub struct FindRequest {
     pub max_nodes: Option<usize>,       // default 300, max 2000
     pub max_depth: Option<u32>,         // default 32, max 64
     pub window_ref: Option<String>,     // --window-ref: `window.ref` of an earlier find
+    pub deadline_ms: Option<u64>,       // --deadline-ms: 100..=5000
+    pub root_ref: Option<String>,       // --root-ref (with root_scope)
+    pub root_scope: Option<String>,     // --scope of the find that listed root_ref
+    pub skeleton: bool,                 // --skeleton: containers only, with child_count
 }
 
 pub enum Action { Click, Focus, SetText(String) }
@@ -80,7 +84,7 @@ Bridges read the text for `SetText` from stdin, never from argv (argv is visible
 
 `holder_pid` is a long-lived process that needs accessibility on (the Claude main process), not the short-lived bridge process. `scope` is the opaque string `find` returned; the bridge passes it through as `--scope <s>`.
 
-Deadlines: `find` 10 s, `action` 8 s, `enable`/`restore` 8 s, `doctor` 5 s (whole operation). Real D-Bus concurrency is bounded by a 32-permit semaphore per operation.
+Deadlines: `find` 10 s (`deadline_ms` + 2 s with `--deadline-ms`), `action` 8 s, `enable`/`restore` 8 s, `doctor` 5 s (whole operation). Real D-Bus concurrency is bounded by a 32-permit semaphore per operation.
 
 ### Shared CLI flags (cargo feature `clap`)
 
@@ -125,7 +129,7 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 <bridge> ax-enable  --holder-pid <pid>
 <bridge> ax-restore --holder-pid <pid>
 <bridge> ax-find    --window <id> [--role R] [--title-contains T] [--all] [--include-hidden] [--max-nodes N] [--max-depth N]
-                    [--window-ref REF]
+                    [--window-ref REF] [--deadline-ms N] [--root-ref REF --scope S] [--skeleton]
 <bridge> ax-action  --scope <scope> --ref <ref> --action click|focus|set-text [--expect-json]
                     # set-text: text on stdin; with --expect-json stdin is one JSON object
 <bridge> ax-features                                                               # {"ax_features":[...]}
@@ -142,6 +146,9 @@ All four bridges (x11, wlroots, kwin, gnome) expose the same optional commands:
 | `find.identity` | element fields `accessible_id`, `depth`, `parent_index`, `path`, `unique` |
 | `action.expect` | `ax-action --expect-json`; `delivery` on every `ax-action` answer; reason `element_changed` |
 | `find.window_ref` | `ax-find --window-ref <ref>`; result key `window_ref_used` |
+| `find.deadline` | `ax-find --deadline-ms <n>` |
+| `find.root` | `ax-find --root-ref <ref> --scope <scope>`; result key `root_ref` |
+| `find.skeleton` | `ax-find --skeleton`; element field `child_count` |
 
 The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in place of `--window`. Unavailable results print JSON and exit 0; bad usage (including invalid UTF-8 on the set-text stdin) exits 2.
 
@@ -215,7 +222,7 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 - `rect_window` is informational when `coords` is `"window_only"`: on XWayland it is in X11 physical px, and it counts from the frame (GTK) or from the client area (Qt), so do not compute click points from it there.
 - Unless `include_hidden` is set, only `showing` elements are returned, and elements that lie fully outside their nearest scrolling ancestor (scroll pane, viewport, list, tree, table, document; nested ones intersected) are dropped, falling back to the window frame. Rows scrolled out of view still report `showing`, so this is what removes them.
 - `coords` is `"screen"` when the frame mapping is known (then `rect_screen` is set) and `"window_only"` otherwise (`rect_window` only, relative to the window frame).
-- `truncated_reason`: `nodes`, `depth` or `deadline` (5 s); absent when not truncated.
+- `truncated_reason`: `nodes`, `depth` or `deadline` (5 s, or `--deadline-ms`); absent when not truncated.
 - `matched_by`: `pid`, `app_id` or `name`. `app_id`/`name` while the hint carried a pid means no accessible app had that pid (Flatpak proxy, helper process); treat it with suspicion.
 - `scope`: opaque, pass unchanged to `ax-action --scope`.
 - `window.ref`: the window's `<bus name><object path>`; pass it to a later `ax-find --window-ref` of the same window.
@@ -223,6 +230,9 @@ The gnome bridge also accepts `--app-id <id> [--title <t>]` on `ax-find` in plac
 - `depth`: levels below the walk root (a direct child of the window frame is 1). `path`: child positions from the walk root down (`path.len() == depth`), as the walk read them; a layout hint, never identity.
 - `parent_index`: the `index` of the nearest listed ancestor, null when none is listed.
 - `unique`: no other walked node has the same `role`, `name` and `accessible_id` (as printed, after redaction). Counted over every node the walk read, listed or not (including nodes the visibility clip dropped; non-`showing` subtrees only with `include_hidden`). null when the result is `truncated`, or when a node of the walk could not be read (a twin may have been missed).
+- `--deadline-ms <n>` (clamped to 100..=5000) shortens one find for polling: the walk stops `n` ms after the command started (instead of after 5 s) and the command ends within `n + 2000` ms (instead of 10 s). A walk it stops answers `truncated: true`, `truncated_reason: "deadline"` with what it read. Exceeding the command limit is a runtime error (exit 1).
+- `--root-ref <ref> --scope <scope>` (each needs the other; clap exits 2 otherwise) walks only below one element. The window is resolved as always; it must be the window `<scope>` names (same bus, window path and app pid), else `out_of_scope`. `<ref>` then gets the `ax-action` checks: same bus (else `out_of_scope`), unchanged peer pid and not gone or `defunct` (else `stale_element`), and a Parent chain of at most 64 steps that reaches the window (else `out_of_scope`). The walk starts at `<ref>` (`index` 0, `depth` 0, `path` [], never listed) with the usual budgets and filters, inheriting the taint of its password-text or terminal ancestors. `scope` and `window` are the window's; the result adds `root_ref`. A rooted walk never answers `no_tree_exposed`, and `unique` is always null. A malformed `<ref>` or `<scope>` string is a runtime error (exit 1), as in `ax-action`.
+- `--skeleton` lists every walked node with at least one child (whatever its role) instead of the interactive filter; each element carries `child_count` (`Accessible.ChildCount`; the walk may have read fewer). It conflicts with `--role`, `--title-contains` and `--all` (clap exits 2) and combines with `--root-ref`, `--max-depth`, `--max-nodes`. `child_count` is absent without `--skeleton`.
 - `window_ref_used` (only with `--window-ref`): the app is matched as without the flag; then the ref is the window when it is on that app's bus, a direct child of its root, not `defunct` and `showing`. Otherwise the flag is ignored (`false`) and the window is chosen by title as usual.
 
 `ax-action`:
@@ -315,7 +325,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 scripts/integration-test.sh   # live test: needs dbus-run-session, at-spi2-core, Xvfb, python3-gi + GTK3
 ```
 
-The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, identity fields (`unique` true for a single button, false for two twins, null when truncated; `accessible_id` from ATK), `--expect-json` match and mismatch with `delivery`, `--window-ref` used, ignored for a bogus ref, and still naming the window after a title change, stale refs after the app exits, and `IsEnabled` restored exactly once.
+The live test runs in a private `dbus-run-session` with its own at-spi-bus-launcher, Xvfb, a temporary `HOME`/`XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`, so it never touches the host session bus, its `IsEnabled`, or the user's dconf. It checks: find a GTK3 button and entry, password text absent from the output, click and set_text reach the app, identity fields (`unique` true for a single button, false for two twins, null when truncated; `accessible_id` from ATK), `--expect-json` match and mismatch with `delivery`, `--window-ref` used, ignored for a bogus ref, and still naming the window after a title change, `--skeleton` (containers only, `child_count`), `--root-ref` (descendants only, relative depth, `unique` null, `out_of_scope` for another window's scope, `stale_element` for a gone ref), `--deadline-ms` polling until a button that appears 1 s after start shows up, stale refs after the app exits, and `IsEnabled` restored exactly once.
 
 ## License
 

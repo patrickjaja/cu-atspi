@@ -13,6 +13,39 @@ pub const HARD_MAX_NODES: usize = 2000;
 pub const DEFAULT_MAX_DEPTH: u32 = 32;
 pub const HARD_MAX_DEPTH: u32 = 64;
 pub const WALK_DEADLINE: Duration = Duration::from_secs(5);
+/// Whole `find` command without `--deadline-ms`.
+pub const FIND_DEADLINE: Duration = Duration::from_secs(10);
+/// Time left after the walk for the detail reads.
+pub const DETAIL_GRACE: Duration = Duration::from_secs(2);
+pub const MIN_DEADLINE_MS: u64 = 100;
+pub const MAX_DEADLINE_MS: u64 = 5000;
+
+/// Walk and whole-command limits. Without `--deadline-ms`: a 5 s walk and a
+/// 10 s command. With it (clamped to 100..=5000): the walk stops `n` ms
+/// after the command started and the command ends within `n + 2000` ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindLimits {
+    /// Walk limit; `None` = [`WALK_DEADLINE`] from the walk's start, capped
+    /// by the command limit minus [`DETAIL_GRACE`].
+    pub walk_from_start: Option<Duration>,
+    pub command: Duration,
+}
+
+pub fn find_limits(deadline_ms: Option<u64>) -> FindLimits {
+    match deadline_ms {
+        None => FindLimits {
+            walk_from_start: None,
+            command: FIND_DEADLINE,
+        },
+        Some(n) => {
+            let walk = Duration::from_millis(n.clamp(MIN_DEADLINE_MS, MAX_DEADLINE_MS));
+            FindLimits {
+                walk_from_start: Some(walk),
+                command: walk + DETAIL_GRACE,
+            }
+        }
+    }
+}
 /// Longest value preview we return.
 pub const VALUE_PREVIEW_CHARS: usize = 200;
 
@@ -145,6 +178,24 @@ pub fn matches_filter(
         }
     }
     true
+}
+
+/// Should a walked (non-root, visible) node be listed? `--skeleton` lists
+/// every node with at least one child instead of the interactive filter
+/// (it excludes `role`, `title_contains` and `all`).
+pub fn listed(
+    n: &NodeFacts,
+    child_count: i32,
+    skeleton: bool,
+    role: Option<&str>,
+    title_contains: Option<&str>,
+    all: bool,
+    taint: Taint,
+) -> bool {
+    if skeleton {
+        return child_count > 0;
+    }
+    matches_filter(n, role, title_contains, all, taint)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +448,42 @@ mod tests {
         assert_eq!(clamp_limits(Some(0), Some(0)), (1, 1));
         assert_eq!(clamp_limits(Some(50_000), Some(500)), (2000, 64));
         assert_eq!(clamp_limits(Some(42), Some(7)), (42, 7));
+    }
+
+    #[test]
+    fn find_limits_clamp_deadline() {
+        assert_eq!(
+            find_limits(None),
+            FindLimits {
+                walk_from_start: None,
+                command: Duration::from_secs(10)
+            }
+        );
+        let l = find_limits(Some(750));
+        assert_eq!(l.walk_from_start, Some(Duration::from_millis(750)));
+        assert_eq!(l.command, Duration::from_millis(2750));
+        assert_eq!(
+            find_limits(Some(0)).walk_from_start,
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(find_limits(Some(1)).command, Duration::from_millis(2100));
+        assert_eq!(
+            find_limits(Some(u64::MAX)).command,
+            Duration::from_millis(7000)
+        );
+    }
+
+    #[test]
+    fn skeleton_lists_containers_instead_of_interactive() {
+        let mut button = facts(Role::Button, &[]);
+        button.n_actions = 1;
+        let panel = facts(Role::Panel, &[]);
+        assert!(listed(&button, 0, false, None, None, false, Taint::None));
+        assert!(!listed(&panel, 3, false, None, None, false, Taint::None));
+        assert!(!listed(&button, 0, true, None, None, false, Taint::None));
+        assert!(listed(&panel, 3, true, None, None, false, Taint::None));
+        assert!(listed(&button, 1, true, None, None, false, Taint::None));
+        assert!(!listed(&panel, 0, true, None, None, true, Taint::None));
     }
 
     #[test]

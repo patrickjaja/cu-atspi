@@ -18,6 +18,9 @@ pub const FEATURES: &[&str] = &[
     "find.identity",
     "action.expect",
     "find.window_ref",
+    "find.deadline",
+    "find.root",
+    "find.skeleton",
 ];
 
 /// The static feature list of this build.
@@ -380,6 +383,9 @@ mod tests {
             "find.identity",
             "action.expect",
             "find.window_ref",
+            "find.deadline",
+            "find.root",
+            "find.skeleton",
         ];
         assert_eq!(features(), &want);
         let v: serde_json::Value = serde_json::from_str(&features_json()).unwrap();

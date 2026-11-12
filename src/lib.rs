@@ -161,11 +161,13 @@ mod json_tests {
                 parent_index: Some(4),
                 path: vec![0, 2, 1],
                 unique: Some(true),
+                child_count: None,
             }],
             truncated: false,
             truncated_reason: None,
             total_seen: 120,
             window_ref_used: None,
+            root_ref: None,
         };
         let v = serde_json::to_value(Outcome::Ok(r)).unwrap();
         assert_eq!(v["coords"], "screen");
@@ -188,6 +190,8 @@ mod json_tests {
         assert_eq!(e["path"], json!([0, 2, 1]));
         assert_eq!(e["unique"], true);
         assert!(v.get("window_ref_used").is_none());
+        assert!(v.get("root_ref").is_none());
+        assert!(e.get("child_count").is_none());
         assert_eq!(
             serde_json::to_value(TruncatedReason::Deadline).unwrap(),
             "deadline"

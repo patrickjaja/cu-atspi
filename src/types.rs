@@ -93,6 +93,17 @@ pub struct FindRequest {
     /// Used instead of the title-based window choice only when it is a
     /// showing, non-defunct toplevel of the matched app; else ignored.
     pub window_ref: Option<String>,
+    /// `--deadline-ms`: walk limit from the command's start, clamped to
+    /// 100..=5000; the command ends within `n + 2000` ms.
+    pub deadline_ms: Option<u64>,
+    /// `--root-ref`: walk only below this element of the window
+    /// (requires `root_scope`).
+    pub root_ref: Option<String>,
+    /// `--scope` with `--root-ref`: the scope of the find that listed it.
+    pub root_scope: Option<String>,
+    /// `--skeleton`: list every node with children instead of the
+    /// interactive filter; elements carry `child_count`.
+    pub skeleton: bool,
 }
 
 /// An action on an element `ref` returned by [`crate::find`].
@@ -441,6 +452,9 @@ pub struct Element {
     /// when the walk did not see the whole window.
     #[serde(default)]
     pub unique: Option<bool>,
+    /// `Accessible.ChildCount`; only in `--skeleton` results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +474,9 @@ pub struct FindResult {
     /// Present only when the request had `--window-ref`: whether it was used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_ref_used: Option<bool>,
+    /// The `--root-ref` this walk started at (absent for a whole-window walk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

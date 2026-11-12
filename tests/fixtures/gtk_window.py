@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """GTK3 window for the live AT-SPI test. Prints READY, CLICKED, TEXT:<value>,
-RENAMED, TWIN."""
+RENAMED, TWIN, LATE."""
 import sys
 
 import gi
@@ -59,7 +59,19 @@ box.pack_start(secret, False, False, 0)
 box.pack_start(Gtk.CheckButton(label="Agree"), False, False, 0)
 box.pack_start(Gtk.Label(label="Status: ready"), False, False, 0)
 
+
+
+def add_late_button():
+    late = Gtk.Button(label="Late button")
+    box.pack_start(late, False, False, 0)
+    late.show()
+    say("LATE")
+    return False
+
+
 win.show_all()
 GLib.timeout_add(700, lambda: (say("READY"), False)[1])
+# Appears 1 s after READY: something to wait for.
+GLib.timeout_add(1700, add_late_button)
 Gtk.main()
 sys.exit(0)

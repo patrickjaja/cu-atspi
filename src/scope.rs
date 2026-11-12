@@ -57,6 +57,15 @@ pub enum ScopeCheck {
     Gone,
 }
 
+/// `--root-ref --scope`: the window `find` resolved must be the window the
+/// scope names (same unique bus, same window path, same app pid).
+pub fn names_window(scope: &Scope, window: &ObjRef, pid: Option<u32>) -> bool {
+    scope.bus.starts_with(':')
+        && window.bus == scope.bus
+        && window.path == scope.window_path
+        && pid == scope.pid
+}
+
 /// Static part: same unique bus.
 pub fn same_bus(scope: &Scope, element: &ObjRef) -> bool {
     scope.bus.starts_with(':') && element.bus == scope.bus
@@ -120,6 +129,22 @@ mod tests {
         ] {
             assert_eq!(Scope::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn root_scope_must_name_the_resolved_window() {
+        let s = Scope {
+            bus: ":1.3".into(),
+            window_path: "/w".into(),
+            pid: Some(7),
+        };
+        assert!(names_window(&s, &r(":1.3", "/w"), Some(7)));
+        assert!(!names_window(&s, &r(":1.3", "/w2"), Some(7)));
+        assert!(!names_window(&s, &r(":1.4", "/w"), Some(7)));
+        assert!(!names_window(&s, &r(":1.3", "/w"), Some(8)));
+        assert!(!names_window(&s, &r(":1.3", "/w"), None));
+        let no_pid = Scope { pid: None, ..s };
+        assert!(names_window(&no_pid, &r(":1.3", "/w"), None));
     }
 
     fn rt() -> tokio::runtime::Runtime {

@@ -21,11 +21,11 @@ use crate::identity::{
 use crate::lease::{self, LeaseError, LeaseStore, StatusOps};
 use crate::request::ActionRequest;
 use crate::roles::{States, ax_role, role_from_u32, role_name, state};
-use crate::scope::{Scope, ScopeCheck, reaches_window, same_bus};
+use crate::scope::{Scope, ScopeCheck, names_window, reaches_window, same_bus};
 use crate::types::*;
 use crate::walk::{
-    self, Budget, NodeFacts, SKELETON_HINT, Taint, ValuePolicy, child_taint, clamp_limits,
-    matches_filter, name_in, value_policy_in,
+    self, Budget, NodeFacts, SKELETON_HINT, Taint, ValuePolicy, child_taint, clamp_limits, name_in,
+    value_policy_in,
 };
 use crate::window::{
     WindowCandidate, WindowChoice, app_name_matches, app_needles, choose_window, is_window_role,
@@ -36,9 +36,7 @@ const CONCURRENCY: usize = 16;
 const MAX_APPS: usize = 256;
 const MAX_APP_CHILDREN: usize = 32;
 const MAX_ACTION_NAMES: i32 = 16;
-const DETAIL_GRACE: Duration = Duration::from_secs(2);
 /// Whole-operation deadlines (connect + lookup + walk + details).
-const FIND_DEADLINE: Duration = Duration::from_secs(10);
 const ACTION_DEADLINE: Duration = Duration::from_secs(8);
 const DOCTOR_DEADLINE: Duration = Duration::from_secs(5);
 const STATUS_DEADLINE: Duration = Duration::from_secs(8);
@@ -49,14 +47,26 @@ fn err(msg: impl Into<String>) -> Error {
     Error(msg.into())
 }
 
+fn format_limit(limit: Duration) -> String {
+    let ms = limit.as_millis();
+    if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
 async fn deadline<T>(
     limit: Duration,
     what: &str,
     fut: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout(limit, fut)
-        .await
-        .unwrap_or_else(|_| Err(err(format!("{what} timed out after {}s", limit.as_secs()))))
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(err(format!(
+            "{what} timed out after {}",
+            format_limit(limit)
+        )))
+    })
 }
 
 // ---------------------------------------------------------------- IsEnabled status
@@ -803,7 +813,15 @@ struct Expand {
     ancestors: Vec<u32>,
 }
 
-async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instant) -> WalkOutput {
+/// BFS below `root`. `root_taint` is inherited from the root's ancestors
+/// (`Taint::None` for the window frame).
+async fn walk_window(
+    ax: &Ax,
+    root: &ObjRef,
+    root_taint: Taint,
+    req: &FindRequest,
+    deadline: Instant,
+) -> WalkOutput {
     let (max_nodes, max_depth) = clamp_limits(req.max_nodes, req.max_depth);
     let mut budget = Budget::new(max_nodes, max_depth);
     let want_description = req
@@ -813,7 +831,7 @@ async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instan
     let mut queue: VecDeque<QItem> = VecDeque::from([QItem {
         obj: root.clone(),
         depth: 0,
-        taint: Taint::None,
+        taint: root_taint,
         clip: None,
         path: Vec::new(),
         ancestors: Vec::new(),
@@ -891,8 +909,10 @@ async fn walk_window(ax: &Ax, root: &ObjRef, req: &FindRequest, deadline: Instan
             }
             if !is_root
                 && visible
-                && matches_filter(
+                && walk::listed(
                     &read.facts,
+                    read.child_count,
+                    req.skeleton,
                     req.role.as_deref(),
                     req.title_contains.as_deref(),
                     req.all,
@@ -974,6 +994,7 @@ fn element_base(hit: &Hit) -> Element {
         parent_index: None,
         path: hit.path.clone(),
         unique: None,
+        child_count: None,
     }
 }
 
@@ -1044,11 +1065,71 @@ async fn element_details(ax: &Ax, hit: Hit, frame: Option<Rect>, mapping: FrameM
 
 /// Find elements in the window the hint describes.
 pub async fn find(req: &FindRequest) -> Result<Outcome<FindResult>> {
-    let end = Instant::now() + FIND_DEADLINE;
-    deadline(FIND_DEADLINE, "ax-find", find_inner(req, end)).await
+    let start = Instant::now();
+    let limits = walk::find_limits(req.deadline_ms);
+    deadline(limits.command, "ax-find", find_inner(req, start, limits)).await
 }
 
-async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResult>> {
+fn stale_root() -> Unavailable {
+    Unavailable::new(
+        Reason::StaleElement,
+        "The --root-ref element no longer exists. Call app_ax_find again to get fresh elements.",
+    )
+}
+
+fn root_out_of_scope() -> Unavailable {
+    Unavailable::new(
+        Reason::OutOfScope,
+        "The --root-ref element is not inside the window this scope names. Call app_ax_find again.",
+    )
+}
+
+/// `--root-ref --scope`: the same checks `ax-action` applies before acting.
+/// Returns the root and the taint it inherits from its ancestors.
+async fn check_root(
+    ax: &Ax,
+    located: &Located,
+    root_ref: &str,
+    root_scope: &str,
+) -> Result<std::result::Result<(ObjRef, Taint), Unavailable>> {
+    let scope =
+        Scope::parse(root_scope).ok_or_else(|| err(format!("invalid scope {root_scope:?}")))?;
+    let root = ObjRef::parse(root_ref)
+        .filter(|r| !r.is_null())
+        .ok_or_else(|| err(format!("invalid root ref {root_ref:?}")))?;
+    if !names_window(&scope, &located.window, located.app.pid) || !same_bus(&scope, &root) {
+        return Ok(Err(root_out_of_scope()));
+    }
+    if bus::peer_pid(ax, &scope.bus).await != scope.pid {
+        return Ok(Err(stale_root()));
+    }
+    match read_states(ax, &root).await {
+        Ok(s) if s.has(state::DEFUNCT) => return Ok(Err(stale_root())),
+        Ok(_) => {}
+        Err(CallError::Gone(_)) => return Ok(Err(stale_root())),
+        Err(e) => return Err(err(format!("read root state: {}", e.message()))),
+    }
+    match reaches_window(
+        &scope,
+        &root,
+        |o| async move { bus::acc_parent(ax, &o).await },
+    )
+    .await
+    {
+        ScopeCheck::Inside => {}
+        ScopeCheck::Outside => return Ok(Err(root_out_of_scope())),
+        ScopeCheck::Gone => return Ok(Err(stale_root())),
+    }
+    let taint = ancestor_taint(ax, &root, &scope.window_path).await;
+    Ok(Ok((root, taint)))
+}
+
+async fn find_inner(
+    req: &FindRequest,
+    start: Instant,
+    limits: walk::FindLimits,
+) -> Result<Outcome<FindResult>> {
+    let end = start + limits.command;
     let a11y = match bus::connect_a11y().await {
         Outcome::Ok(a) => a,
         Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
@@ -1073,13 +1154,31 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         ),
         None => FrameMapping::UNKNOWN,
     };
+    let rooted = match (req.root_ref.as_deref(), req.root_scope.as_deref()) {
+        (Some(root_ref), Some(root_scope)) => {
+            match check_root(ax, &located, root_ref, root_scope).await? {
+                Ok(root) => Some(root),
+                Err(u) => return Ok(Outcome::Unavailable(u)),
+            }
+        }
+        (None, None) => None,
+        _ => return Err(err("--root-ref and --scope need each other")),
+    };
     // Leave room for the detail reads inside the operation deadline.
-    let walk_end = (Instant::now() + walk::WALK_DEADLINE).min(end - DETAIL_GRACE);
+    let walk_end = match limits.walk_from_start {
+        Some(walk) => start + walk,
+        None => (Instant::now() + walk::WALK_DEADLINE).min(end - walk::DETAIL_GRACE),
+    };
+    let (walk_root, root_taint) = match &rooted {
+        Some((root, taint)) => (root, *taint),
+        None => (&located.window, Taint::None),
+    };
     let (walked, toolkit) = tokio::join!(
-        walk_window(ax, &located.window, req, walk_end),
+        walk_window(ax, walk_root, root_taint, req, walk_end),
         toolkit_name(ax, &located.app.obj)
     );
-    if !walked.budget.truncated() && walk::is_skeleton(&walked.below_root) {
+    // A rooted walk never answers no_tree_exposed: an empty list is an answer.
+    if rooted.is_none() && !walked.budget.truncated() && walk::is_skeleton(&walked.below_root) {
         return Ok(Outcome::unavailable(Reason::NoTreeExposed, SKELETON_HINT));
     }
     let detail_end = end - Duration::from_millis(200);
@@ -1090,13 +1189,18 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         .iter()
         .map(|h| (h.index, h.ancestors.clone()))
         .collect();
+    let skeleton = req.skeleton;
     let mut elements: Vec<Element> = stream::iter(walked.hits)
         .map(|hit| async move {
-            let fallback = element_base(&hit);
+            let mut fallback = element_base(&hit);
             let clip = hit.clip;
-            let el = tokio::time::timeout_at(detail_end, element_details(ax, hit, frame, mapping))
-                .await
-                .unwrap_or(fallback);
+            let child_count = skeleton.then(|| u32::try_from(hit.read.child_count).unwrap_or(0));
+            fallback.child_count = child_count;
+            let mut el =
+                tokio::time::timeout_at(detail_end, element_details(ax, hit, frame, mapping))
+                    .await
+                    .unwrap_or(fallback);
+            el.child_count = child_count;
             // Scrolled-out rows still report `showing`: clip them to the
             // nearest scrolling ancestor, else to the window frame.
             let extents = match (el.rect_window, frame) {
@@ -1114,7 +1218,7 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         &mut elements,
         &ancestors,
         &walked.identities,
-        !walked.budget.truncated(),
+        !walked.budget.truncated() && rooted.is_none(),
     );
 
     let scope = Scope {
@@ -1148,6 +1252,7 @@ async fn find_inner(req: &FindRequest, end: Instant) -> Result<Outcome<FindResul
         truncated_reason: walked.budget.reason,
         total_seen: walked.budget.seen,
         window_ref_used: located.window_ref_used,
+        root_ref: rooted.map(|(root, _)| root.id()),
     }))
 }
 

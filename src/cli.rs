@@ -43,6 +43,18 @@ pub struct AxFindFlags {
     /// `window.ref` of an earlier ax-find of this window (feature `find.window_ref`).
     #[arg(long)]
     pub window_ref: Option<String>,
+    /// Stop the walk n ms after the start (100..=5000; feature `find.deadline`).
+    #[arg(long)]
+    pub deadline_ms: Option<u64>,
+    /// Walk only below this element ref (needs `--scope`; feature `find.root`).
+    #[arg(long, requires = "scope")]
+    pub root_ref: Option<String>,
+    /// The `scope` of the ax-find that listed `--root-ref`.
+    #[arg(long, requires = "root_ref")]
+    pub scope: Option<String>,
+    /// List containers only, with `child_count` (feature `find.skeleton`).
+    #[arg(long, conflicts_with_all = ["role", "title_contains", "all"])]
+    pub skeleton: bool,
 }
 
 impl AxFindFlags {
@@ -57,6 +69,10 @@ impl AxFindFlags {
             max_nodes: self.max_nodes,
             max_depth: self.max_depth,
             window_ref: self.window_ref.clone(),
+            deadline_ms: self.deadline_ms,
+            root_ref: self.root_ref.clone(),
+            root_scope: self.scope.clone(),
+            skeleton: self.skeleton,
         }
     }
 }
@@ -168,7 +184,7 @@ mod tests {
                 include_hidden: true,
                 max_nodes: Some(50),
                 max_depth: Some(7),
-                window_ref: None,
+                ..Default::default()
             }
         );
         let Cmd::AxFind { ax, .. } = parse(&[
@@ -189,6 +205,63 @@ mod tests {
             panic!()
         };
         assert_eq!(ax, AxFindFlags::default());
+    }
+
+    #[test]
+    fn find_flags_deadline_root_skeleton() {
+        let Cmd::AxFind { ax, .. } = parse(&[
+            "ax-find",
+            "--window",
+            "1",
+            "--deadline-ms",
+            "300",
+            "--root-ref",
+            ":1.4/org/a11y/atspi/accessible/9",
+            "--scope",
+            "v1|:1.4|/org/a11y/atspi/accessible/1|7",
+            "--skeleton",
+            "--max-depth",
+            "2",
+        ])
+        .unwrap() else {
+            panic!()
+        };
+        let req = ax.request(WindowHint::default());
+        assert_eq!(req.deadline_ms, Some(300));
+        assert_eq!(
+            req.root_ref.as_deref(),
+            Some(":1.4/org/a11y/atspi/accessible/9")
+        );
+        assert_eq!(
+            req.root_scope.as_deref(),
+            Some("v1|:1.4|/org/a11y/atspi/accessible/1|7")
+        );
+        assert!(req.skeleton);
+        assert_eq!(req.max_depth, Some(2));
+        for args in [
+            &["ax-find", "--window", "1", "--root-ref", "r"][..],
+            &["ax-find", "--window", "1", "--scope", "s"][..],
+            &[
+                "ax-find",
+                "--window",
+                "1",
+                "--skeleton",
+                "--role",
+                "AXButton",
+            ][..],
+            &[
+                "ax-find",
+                "--window",
+                "1",
+                "--skeleton",
+                "--title-contains",
+                "x",
+            ][..],
+            &["ax-find", "--window", "1", "--skeleton", "--all"][..],
+            &["ax-find", "--window", "1", "--deadline-ms", "-5"][..],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
     }
 
     #[test]
