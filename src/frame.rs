@@ -98,6 +98,39 @@ fn classify_x11(atspi: Rect, window: Option<Rect>, client: Option<Rect>) -> Fram
     }
 }
 
+/// `--window-ref` picked the window: may the hint's rects (which describe
+/// the window the bridge resolved) map its coordinates? Yes when the hint
+/// has no title or the ref window still carries it (whitespace and dashes
+/// normalized, case-insensitive); otherwise only when, on X11, the ref
+/// window's global extents match the hint's window or client rect within
+/// 2 px. Else the ref may name another window of the app, and the result
+/// must stay `window_only`. A hint without a rect has nothing to misplace.
+pub fn window_ref_geometry_ok(
+    hint_title: Option<&str>,
+    ref_title: &str,
+    x11: bool,
+    ref_extents: Option<Rect>,
+    window: Option<Rect>,
+    client: Option<Rect>,
+) -> bool {
+    let Some(hint) = hint_title.filter(|t| !t.trim().is_empty()) else {
+        return true;
+    };
+    let window = window.filter(Rect::usable);
+    let client = client.filter(Rect::usable);
+    // Without a rect the hint gives no geometry to misplace.
+    if (window.is_none() && client.is_none()) || crate::window::same_title(hint, ref_title) {
+        return true;
+    }
+    let Some(ext) = ref_extents.filter(Rect::usable) else {
+        return false;
+    };
+    x11 && [window, client]
+        .into_iter()
+        .flatten()
+        .any(|r| same_pos(&ext, &r) && same_size(&ext, &r))
+}
+
 // TODO(#306 item 9): GTK3 CSD windows report frame extents that include the
 // client-side shadow (e.g. -26,-23 around the visible window). Accept a
 // frame larger than the window rect by a symmetric shadow margin and offset
@@ -353,6 +386,63 @@ mod tests {
             assert_eq!(m.class, case.class, "{}", case.name);
             assert_eq!((m.dx, m.dy), case.offset, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn window_ref_geometry_needs_the_same_title_or_x11_extents() {
+        let rect = Some(r(100, 50, 800, 630));
+        let client = Some(r(100, 80, 800, 600));
+        let ok = |hint: Option<&str>, title: &str, x11: bool, ext: Option<Rect>| {
+            window_ref_geometry_ok(hint, title, x11, ext, rect, client)
+        };
+        // The ref window still carries the hint's title: the rect is its own.
+        assert!(ok(Some("Notes - Editor"), "Notes - Editor", false, None));
+        assert!(ok(
+            Some("Notes \u{2014} Editor"),
+            "notes  - editor",
+            false,
+            None
+        ));
+        // No hint title: nothing to compare against.
+        assert!(ok(None, "Other", false, None));
+        assert!(ok(Some("  "), "Other", false, None));
+        // Another title: the hint's rect may be another window's.
+        assert!(!ok(Some("Notes - Editor"), "Settings", false, None));
+        assert!(!ok(
+            Some("Notes - Editor"),
+            "Notes",
+            false,
+            Some(r(100, 50, 800, 630))
+        ));
+        // X11: the ref window's global extents prove it is the same window.
+        assert!(ok(
+            Some("Notes - Editor"),
+            "Settings",
+            true,
+            Some(r(101, 49, 800, 630))
+        ));
+        assert!(ok(
+            Some("Notes - Editor"),
+            "Settings",
+            true,
+            Some(r(100, 80, 800, 600))
+        ));
+        assert!(!ok(
+            Some("Notes - Editor"),
+            "Settings",
+            true,
+            Some(r(500, 50, 800, 630))
+        ));
+        assert!(!ok(Some("Notes - Editor"), "Settings", true, None));
+        // No hint rect: nothing of the hint is mapped (X11 SCREEN is global).
+        assert!(window_ref_geometry_ok(
+            Some("A"),
+            "B",
+            true,
+            Some(r(100, 50, 800, 630)),
+            None,
+            None
+        ));
     }
 
     #[test]

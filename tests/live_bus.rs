@@ -453,6 +453,22 @@ fn identity_expect_window_ref(fixture: &Fixture, hint: &WindowHint, result: &Fin
     assert_eq!(renamed.window_ref_used, Some(true));
     assert_eq!(renamed.window.title, "cu-atspi fixture (renamed)");
     assert_eq!(renamed.scope, result.scope);
+    // No hint rect: X11 SCREEN coordinates stay global.
+    assert_eq!(renamed.coords, Coords::Screen);
+    // A hint rect of the listed title, which the ref window no longer
+    // carries and whose extents differ: no screen geometry from it.
+    let elsewhere = find(&FindRequest {
+        window: WindowHint {
+            rect_screen_logical: Some(cu_atspi::Rect::new(3000, 3000, 50, 40)),
+            ..hint.clone()
+        },
+        window_ref: Some(result.window.element_ref.clone()),
+        ..Default::default()
+    });
+    assert_eq!(elsewhere.window_ref_used, Some(true));
+    assert_eq!(elsewhere.coords, Coords::WindowOnly);
+    assert_eq!(elsewhere.window.rect_screen, None);
+    assert!(elsewhere.elements.iter().all(|e| e.rect_screen.is_none()));
 }
 
 /// find.skeleton and find.root.

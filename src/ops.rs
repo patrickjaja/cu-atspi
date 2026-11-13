@@ -1197,7 +1197,19 @@ async fn find_inner(
         Outcome::Ok(l) => l,
         Outcome::Unavailable(u) => return Ok(Outcome::Unavailable(u)),
     };
+    // `--window-ref` may name another window than the one the hint's rects
+    // describe: then nothing is mapped to screen from them.
+    let ref_geometry_ok = located.window_ref_used != Some(true)
+        || crate::frame::window_ref_geometry_ok(
+            req.window.title.as_deref(),
+            &located.title,
+            req.window.x11,
+            located.extents,
+            req.window.rect_screen_logical,
+            req.window.client_rect_screen_logical,
+        );
     let mapping = match located.extents {
+        _ if !ref_geometry_ok => FrameMapping::UNKNOWN,
         Some(frame) => classify_frame(
             frame,
             req.window.rect_screen_logical,
@@ -1296,7 +1308,7 @@ async fn find_inner(
             id: req.window.id.clone(),
             title: located.title,
             element_ref: located.window.id(),
-            rect_screen: req.window.rect_screen_logical,
+            rect_screen: req.window.rect_screen_logical.filter(|_| ref_geometry_ok),
             output: req.window.output.clone(),
             frame_class: mapping.class,
         },

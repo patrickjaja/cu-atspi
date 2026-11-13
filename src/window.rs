@@ -95,6 +95,11 @@ pub fn normalize_title(title: &str) -> String {
     folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The same window title after [`normalize_title`], ignoring case.
+pub fn same_title(a: &str, b: &str) -> bool {
+    normalize_title(a).to_lowercase() == normalize_title(b).to_lowercase()
+}
+
 /// `lenient_single`: the app was matched by pid. If it has exactly one
 /// showing window, that window is the answer even when no title rule
 /// matches (the title then only disambiguates between several windows).
