@@ -48,7 +48,7 @@ pub(crate) async fn set_text_with<E: EditOps>(
             });
         }
         Err(CallError::Gone(m)) => return Err(CallError::Gone(m)),
-        Ok(false) | Err(CallError::Other(_)) => {}
+        Ok(false) | Err(CallError::Reply(_) | CallError::Other(_)) => {}
     }
     let fail = |error: String| SetTextOutcome {
         ok: Some(false),

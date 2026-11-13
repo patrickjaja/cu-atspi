@@ -1390,28 +1390,44 @@ where
 }
 
 /// How a call that can change the app went.
+#[derive(Debug, PartialEq, Eq)]
 enum Sent {
     Replied(bool),
-    /// No reply in time (a modal dialog blocks it): dispatched.
+    /// No (usable) reply in time (a modal dialog blocks it): dispatched,
+    /// effect unknown.
     NoReply,
     /// The element vanished: stale, effect unknown.
     Gone,
-    /// The app answered with an error (unsupported method, refused write).
+    /// The app answered with a D-Bus error reply (unsupported method,
+    /// refused write) and the element still exists.
     Rejected,
 }
 
-/// Classify a mutating call. A "gone"-class error whose element still exists
-/// is the app refusing the call (e.g. an unknown method), not a vanished element.
-async fn sent<T>(ax: &Ax, obj: &ObjRef, r: R2<T>, replied: impl FnOnce(T) -> bool) -> Sent {
+/// Classify a mutating call. Only a D-Bus error reply is a refusal, and only
+/// while the element still exists (`exists` is asked then, and only then);
+/// a missing reply, a transport error or a reply of an unexpected type is
+/// "dispatched".
+async fn sent_by<T, F, Fut>(r: R2<T>, replied: impl FnOnce(T) -> bool, exists: F) -> Sent
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     match r {
         Ok(v) => Sent::Replied(replied(v)),
-        Err(CallError::Timeout(_)) => Sent::NoReply,
-        Err(CallError::Gone(_)) => match read_states(ax, obj).await {
-            Ok(s) if !s.has(state::DEFUNCT) => Sent::Rejected,
-            _ => Sent::Gone,
-        },
-        Err(CallError::Other(_)) => Sent::Rejected,
+        Err(CallError::Gone(_) | CallError::Reply(_)) => {
+            if exists().await {
+                Sent::Rejected
+            } else {
+                Sent::Gone
+            }
+        }
+        Err(CallError::Timeout(_) | CallError::Other(_)) => Sent::NoReply,
     }
+}
+
+async fn sent<T>(ax: &Ax, obj: &ObjRef, r: R2<T>, replied: impl FnOnce(T) -> bool) -> Sent {
+    let exists = || async { matches!(read_states(ax, obj).await, Ok(s) if !s.has(state::DEFUNCT)) };
+    sent_by(r, replied, exists).await
 }
 
 /// The parts of a result that depend on the action.
@@ -1421,6 +1437,8 @@ struct Done {
     error: Option<String>,
     delivery: Delivery,
     already: Option<bool>,
+    /// No reply came: the app is busy (often a modal dialog), skip `post`.
+    no_reply: bool,
 }
 
 impl Done {
@@ -1431,6 +1449,7 @@ impl Done {
             error: None,
             delivery: Delivery::Sent,
             already: None,
+            no_reply: false,
         }
     }
 
@@ -1441,6 +1460,7 @@ impl Done {
             error: None,
             delivery: Delivery::SentUnverified,
             already: None,
+            no_reply: true,
         }
     }
 
@@ -1451,6 +1471,7 @@ impl Done {
             error: Some(error.into()),
             delivery: Delivery::SentUnverified,
             already: None,
+            no_reply: false,
         }
     }
 
@@ -1461,6 +1482,7 @@ impl Done {
             error: Some(error.into()),
             delivery: Delivery::Sent,
             already: None,
+            no_reply: false,
         }
     }
 }
@@ -1562,6 +1584,7 @@ async fn ensure(t: &Target<'_>, goal: Goal) -> std::result::Result<Done, Outcome
                 error: None,
                 delivery: Delivery::NotSent,
                 already: Some(true),
+                no_reply: false,
             });
         }
         Step::Unsupported(hint) => return Err(unsupported(hint)),
@@ -1573,11 +1596,13 @@ async fn ensure(t: &Target<'_>, goal: Goal) -> std::result::Result<Done, Outcome
             ));
         }
         Step::DoAction(idx) => {
-            let i = i32::try_from(idx).unwrap_or(0);
+            let (Ok(i), Some(name)) = (i32::try_from(idx), names.get(idx)) else {
+                return Err(unsupported("The element has no usable action for this."));
+            };
             let r = bus::acc_call::<_, bool>(ax, obj, ACTION, "DoAction", &(i,)).await;
             (
                 sent(ax, obj, r, |b| b).await,
-                format!("action:{}", names[idx].trim().to_lowercase()),
+                format!("action:{}", name.trim().to_lowercase()),
             )
         }
         Step::SelectChild => {
@@ -1895,7 +1920,7 @@ async fn action_inner(
             Err(answer) => return Ok(answer),
         };
         // After "dispatched" the app is busy (often a modal dialog): skip the read-back.
-        let post = if done.method == "dispatched" {
+        let post = if done.no_reply {
             None
         } else {
             post_state(ax, &obj, taint).await
@@ -1930,7 +1955,12 @@ async fn action_inner(
                     .with_candidates(names.into_iter().filter(|n| !n.is_empty()).collect()),
                 ));
             };
-            let i = i32::try_from(idx).unwrap_or(0);
+            let Ok(i) = i32::try_from(idx) else {
+                return Ok(Outcome::unavailable(
+                    Reason::NoAction,
+                    "The element has no usable click-like action; click it by position instead.",
+                ));
+            };
             match bus::acc_call::<_, bool>(ax, &obj, ACTION, "DoAction", &(i,)).await {
                 Ok(ok) => (
                     Some(ok),
@@ -1939,7 +1969,9 @@ async fn action_inner(
                 ),
                 Err(CallError::Timeout(_)) => (None, "dispatched".into(), None),
                 Err(CallError::Gone(_)) => return Ok(stale_sent("The element disappeared.")),
-                Err(CallError::Other(m)) => return Err(err(format!("DoAction: {m}"))),
+                Err(CallError::Reply(m) | CallError::Other(m)) => {
+                    return Err(err(format!("DoAction: {m}")));
+                }
             }
         }
         Action::Focus => {
@@ -1953,7 +1985,9 @@ async fn action_inner(
                 Ok(ok) => (Some(ok), "grab_focus".into(), None),
                 Err(CallError::Timeout(_)) => (None, "dispatched".into(), None),
                 Err(CallError::Gone(_)) => return Ok(stale_sent("The element disappeared.")),
-                Err(CallError::Other(m)) => return Err(err(format!("GrabFocus: {m}"))),
+                Err(CallError::Reply(m) | CallError::Other(m)) => {
+                    return Err(err(format!("GrabFocus: {m}")));
+                }
             }
         }
         Action::SetText(text) => {
@@ -2063,6 +2097,48 @@ mod tests {
         assert_eq!(Delivery::of_reply(Some(true)), Delivery::Sent);
         assert_eq!(Delivery::of_reply(Some(false)), Delivery::Sent);
         assert_eq!(Delivery::of_reply(None), Delivery::SentUnverified);
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn sent_is_rejected_only_for_an_error_reply_of_a_live_element() {
+        let run = |r: R2<bool>, exists: bool| block_on(sent_by(r, |b| b, || async move { exists }));
+        assert_eq!(run(Ok(true), true), Sent::Replied(true));
+        assert_eq!(run(Ok(false), true), Sent::Replied(false));
+        // No reply: dispatched, whatever the element does.
+        for exists in [true, false] {
+            assert_eq!(
+                run(Err(CallError::Timeout("t".into())), exists),
+                Sent::NoReply
+            );
+            assert_eq!(
+                run(Err(CallError::Other("io".into())), exists),
+                Sent::NoReply
+            );
+        }
+        // An error reply: refused while the element exists, else it vanished.
+        assert_eq!(run(Err(CallError::Reply("e".into())), true), Sent::Rejected);
+        assert_eq!(run(Err(CallError::Reply("e".into())), false), Sent::Gone);
+        assert_eq!(run(Err(CallError::Gone("g".into())), true), Sent::Rejected);
+        assert_eq!(run(Err(CallError::Gone("g".into())), false), Sent::Gone);
+        // The existence read is made only for error replies.
+        let asked = std::cell::Cell::new(false);
+        let probe = || async {
+            asked.set(true);
+            true
+        };
+        block_on(sent_by(
+            Err::<bool, _>(CallError::Timeout("t".into())),
+            |b| b,
+            probe,
+        ));
+        assert!(!asked.get());
     }
 
     #[test]

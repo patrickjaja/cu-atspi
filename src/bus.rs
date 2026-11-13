@@ -44,16 +44,29 @@ pub(crate) enum CallError {
     /// No reply within [`CALL_TIMEOUT`]. A modal dialog opened by `DoAction`
     /// blocks the toolkit's reply, so for actions this means "dispatched".
     Timeout(String),
+    /// The peer answered with a D-Bus error reply that is not a "gone" one
+    /// (a refused write, an unsupported call).
+    Reply(String),
+    /// Anything else: transport errors, a reply of an unexpected type.
     Other(String),
 }
 
 impl CallError {
     pub(crate) fn message(&self) -> &str {
         match self {
-            CallError::Gone(m) | CallError::Timeout(m) | CallError::Other(m) => m,
+            CallError::Gone(m)
+            | CallError::Timeout(m)
+            | CallError::Reply(m)
+            | CallError::Other(m) => m,
         }
     }
 }
+
+/// Error names that mean "no reply came", not "the peer refused".
+const NO_REPLY: &[&str] = &[
+    "org.freedesktop.DBus.Error.NoReply",
+    "org.freedesktop.DBus.Error.TimedOut",
+];
 
 fn classify(err: zbus::Error) -> CallError {
     const GONE: &[&str] = &[
@@ -75,8 +88,24 @@ fn classify(err: zbus::Error) -> CallError {
         ),
         _ => false,
     };
+    // The connection's own `method_timeout` (same length as our outer
+    // timeout) often fires first, as an I/O error of kind `TimedOut`.
+    let timed_out = match &err {
+        zbus::Error::InputOutput(io) => io.kind() == std::io::ErrorKind::TimedOut,
+        zbus::Error::MethodError(name, _, _) => NO_REPLY.contains(&name.as_str()),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::NoReply(_) | zbus::fdo::Error::TimedOut(_)
+        ),
+        _ => false,
+    };
+    let reply = matches!(&err, zbus::Error::MethodError(..) | zbus::Error::FDO(_));
     if gone {
         CallError::Gone(err.to_string())
+    } else if timed_out {
+        CallError::Timeout(err.to_string())
+    } else if reply {
+        CallError::Reply(err.to_string())
     } else {
         CallError::Other(err.to_string())
     }
@@ -497,6 +526,72 @@ pub(crate) async fn peer_pid(ax: &Ax, bus: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn error_reply(name: &str) -> zbus::Error {
+        let call = zbus::message::Message::method_call("/", "Get")
+            .unwrap()
+            .destination(":1.2")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        zbus::message::Message::error(&call.header(), name)
+            .unwrap()
+            .build(&("detail",))
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn classify_no_reply_as_timeout() {
+        let io = zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        )));
+        assert!(matches!(classify(io), CallError::Timeout(_)));
+        assert!(matches!(
+            classify(error_reply("org.freedesktop.DBus.Error.NoReply")),
+            CallError::Timeout(_)
+        ));
+        assert!(matches!(
+            classify(zbus::Error::FDO(Box::new(zbus::fdo::Error::TimedOut(
+                "t".into()
+            )))),
+            CallError::Timeout(_)
+        ));
+    }
+
+    #[test]
+    fn classify_error_replies_and_the_rest() {
+        assert!(matches!(
+            classify(error_reply("org.freedesktop.DBus.Error.UnknownObject")),
+            CallError::Gone(_)
+        ));
+        assert!(matches!(
+            classify(error_reply("org.freedesktop.DBus.Error.Failed")),
+            CallError::Reply(_)
+        ));
+        assert!(matches!(
+            classify(error_reply(
+                "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code21"
+            )),
+            CallError::Reply(_)
+        ));
+        assert!(matches!(
+            classify(zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+                "no".into()
+            )))),
+            CallError::Reply(_)
+        ));
+        let broken = zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "closed",
+        )));
+        assert!(matches!(classify(broken), CallError::Other(_)));
+        assert!(matches!(
+            classify(zbus::Error::InvalidReply),
+            CallError::Other(_)
+        ));
+    }
 
     #[test]
     fn ref_round_trip_and_validation() {
