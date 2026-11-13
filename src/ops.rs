@@ -276,11 +276,14 @@ async fn read_states(ax: &Ax, obj: &ObjRef) -> R2<States> {
     Ok(States::from_words(&words))
 }
 
-async fn read_name(ax: &Ax, obj: &ObjRef) -> String {
+async fn try_read_name(ax: &Ax, obj: &ObjRef) -> R2<String> {
     bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Name")
         .await
         .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+}
+
+async fn read_name(ax: &Ax, obj: &ObjRef) -> String {
+    try_read_name(ax, obj).await.unwrap_or_default()
 }
 
 /// `Accessible.AccessibleId` (at-spi2-core >= 2.34); `None` when missing.
@@ -290,11 +293,36 @@ async fn read_accessible_id(ax: &Ax, obj: &ObjRef) -> Option<String> {
         .ok()
 }
 
-async fn read_description(ax: &Ax, obj: &ObjRef) -> String {
+async fn try_read_description(ax: &Ax, obj: &ObjRef) -> R2<String> {
     bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Description")
         .await
         .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+}
+
+async fn read_description(ax: &Ax, obj: &ObjRef) -> String {
+    try_read_description(ax, obj).await.unwrap_or_default()
+}
+
+/// Everything the redaction rules look at, or `None` when any read fails.
+async fn read_taint_facts(ax: &Ax, obj: &ObjRef) -> Option<NodeFacts> {
+    let (role, states, name, description, ifaces) = tokio::join!(
+        read_role(ax, obj),
+        read_states(ax, obj),
+        try_read_name(ax, obj),
+        try_read_description(ax, obj),
+        bus::acc_call::<_, Vec<String>>(ax, obj, ACCESSIBLE, "GetInterfaces", &()),
+    );
+    let ifaces = parse_ifaces(&ifaces.ok()?);
+    Some(NodeFacts {
+        role: Some(role.ok()?),
+        name: name.ok()?,
+        description: description.ok()?,
+        states: states.ok()?,
+        n_actions: 0,
+        editable_text_iface: ifaces.editable_text,
+        text_iface: ifaces.text,
+        value_iface: ifaces.value,
+    })
 }
 
 async fn read_ifaces(ax: &Ax, obj: &ObjRef) -> Ifaces {
@@ -375,6 +403,8 @@ struct NodeRead {
     facts: NodeFacts,
     ifaces: Ifaces,
     child_count: i32,
+    /// `ChildCount` could be read (else `child_count` is 0).
+    child_count_read: bool,
     description_read: bool,
     accessible_id: Option<String>,
 }
@@ -390,6 +420,17 @@ async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead
     );
     let states = states?;
     let role = role.unwrap_or(Role::Unknown);
+    // The description can make an editable or text-like node a secret
+    // (redaction), so it is read for those even without a title filter.
+    let want_description = want_description
+        || walk::label_can_redact(&NodeFacts {
+            role: Some(role),
+            states,
+            editable_text_iface: ifaces.editable_text,
+            text_iface: ifaces.text,
+            value_iface: ifaces.value,
+            ..Default::default()
+        });
     let (n_actions, description) = tokio::join!(
         async {
             if ifaces.action {
@@ -418,6 +459,7 @@ async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead
             value_iface: ifaces.value,
         },
         ifaces,
+        child_count_read: child_count.is_ok(),
         child_count: child_count.unwrap_or(0).max(0),
         description_read: want_description,
         accessible_id,
@@ -896,6 +938,10 @@ async fn walk_window(
                     item.taint,
                 ));
             }
+            if (is_root || visible) && !read.child_count_read {
+                // Its children cannot be walked: a twin may be among them.
+                identities.missed();
+            }
             let taint_below = child_taint(item.taint, &read.facts);
             if (is_root || visible) && budget.admit_children(item.depth, read.child_count) {
                 let clips = walk::is_clip_role(read.facts.role()) && read.ifaces.component;
@@ -953,9 +999,15 @@ async fn walk_window(
             budget.deadline();
             break;
         };
-        for (e, ((children, dropped), clip)) in expand.into_iter().zip(child_reads) {
+        for (e, ((mut children, dropped), clip)) in expand.into_iter().zip(child_reads) {
             if dropped {
                 budget.dropped_children();
+            }
+            // A child on another bus (an embedded socket/plug) is outside the
+            // scope's bus, so nothing could act on it: not walked.
+            children.retain(|c| c.bus == root.bus);
+            if !walk::child_list_complete(Some(e.child_count), limit, children.len()) {
+                identities.missed();
             }
             debug_assert!(e.ancestors.last() == Some(&e.index));
             for (position, child) in children.into_iter().enumerate() {
@@ -1311,14 +1363,18 @@ fn out_of_scope() -> Outcome<ActionResult> {
     )
 }
 
-/// Taint inherited from the ancestors below the window (password text or
-/// terminal roles). The outermost tainted ancestor wins, as in the walk,
-/// where taint is sticky from the top.
+/// Taint inherited from the ancestors up to the window, by the walk's own
+/// rule ([`walk::inherited_taint`]): password text, terminals and
+/// secret-labelled editable ancestors, outermost first. A Parent or facts
+/// read that fails before the window is reached is the strictest taint.
 async fn ancestor_taint(ax: &Ax, obj: &ObjRef, window_path: &str) -> Taint {
-    let mut found = Taint::None;
+    // Nearest ancestor first.
+    let mut chain: Vec<Option<NodeFacts>> = Vec::new();
+    let mut reached = false;
     let mut cur = obj.clone();
-    for _ in 0..crate::scope::MAX_PARENT_STEPS {
+    for _ in 0..=crate::scope::MAX_PARENT_STEPS {
         if cur.path == window_path {
+            reached = true;
             break;
         }
         let Ok(parent) = bus::acc_parent(ax, &cur).await else {
@@ -1327,14 +1383,16 @@ async fn ancestor_taint(ax: &Ax, obj: &ObjRef, window_path: &str) -> Taint {
         if parent.is_null() || parent.bus != obj.bus {
             break;
         }
-        match read_role(ax, &parent).await {
-            Ok(Role::PasswordText) => found = Taint::Secret,
-            Ok(Role::Terminal) => found = Taint::Terminal,
-            _ => {}
+        let facts = read_taint_facts(ax, &parent).await;
+        let failed = facts.is_none();
+        chain.push(facts);
+        if failed {
+            break;
         }
         cur = parent;
     }
-    found
+    chain.reverse();
+    walk::inherited_taint(&chain, reached)
 }
 
 async fn post_state(ax: &Ax, obj: &ObjRef, taint: Taint) -> Option<PostState> {

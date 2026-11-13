@@ -257,7 +257,7 @@ pub fn value_policy(n: &NodeFacts) -> ValuePolicy {
     if !wants_text && !n.value_iface {
         return ValuePolicy::Skip;
     }
-    if (editable || text_like(role)) && (looks_secret(&n.name) || looks_secret(&n.description)) {
+    if label_can_redact(n) && (looks_secret(&n.name) || looks_secret(&n.description)) {
         return ValuePolicy::Redacted;
     }
     ValuePolicy::Read
@@ -284,6 +284,43 @@ pub fn child_taint(parent: Taint, n: &NodeFacts) -> Taint {
         _ if value_policy(n) == ValuePolicy::Redacted => Taint::Secret,
         _ => Taint::None,
     }
+}
+
+/// The taint an element inherits from its ancestors below the window, with
+/// the walk's own rule ([`child_taint`], sticky from the top). `chain` holds
+/// the ancestors' facts from the window frame down to the element's parent
+/// (`None`: a read failed); `reached` says the Parent chain reached the
+/// window. A failed read or an incomplete chain is the strictest taint.
+pub fn inherited_taint(chain: &[Option<NodeFacts>], reached: bool) -> Taint {
+    if !reached {
+        return Taint::Terminal;
+    }
+    let mut taint = Taint::None;
+    for facts in chain {
+        match facts {
+            Some(f) => taint = child_taint(taint, f),
+            None => return Taint::Terminal,
+        }
+    }
+    taint
+}
+
+/// May the name or description make this node a secret ([`value_policy`])?
+/// Only then must the description be read for redaction.
+pub fn label_can_redact(n: &NodeFacts) -> bool {
+    n.states.has(state::EDITABLE) || n.editable_text_iface || text_like(n.role())
+}
+
+/// Did a child list read every child the walk had room for? `child_count`
+/// is `ChildCount` (`None`: unreadable), `slots` the walk's room, `read` the
+/// non-null children on the walk root's bus. A short list (failed indexed
+/// reads, a reply shorter than `ChildCount`, null refs, children on another
+/// bus) may hide a twin, so `unique` is unknown then.
+pub fn child_list_complete(child_count: Option<i32>, slots: usize, read: usize) -> bool {
+    let Some(count) = child_count else {
+        return false;
+    };
+    read >= usize::try_from(count).unwrap_or(0).min(slots)
 }
 
 /// [`value_policy`] under an inherited taint.
@@ -686,6 +723,72 @@ mod tests {
             true,
             Taint::Terminal
         ));
+    }
+
+    #[test]
+    fn inherited_taint_from_ancestors_like_the_walk() {
+        let panel = facts(Role::Panel, &[]);
+        let term = facts(Role::Terminal, &[]);
+        let pw = facts(Role::PasswordText, &[]);
+        let mut labelled = facts(Role::Entry, &[state::EDITABLE]);
+        labelled.text_iface = true;
+        labelled.name = "API token".into();
+        let ok = |f: &NodeFacts| Some(f.clone());
+        // Window first, element's parent last.
+        assert_eq!(inherited_taint(&[], true), Taint::None);
+        assert_eq!(
+            inherited_taint(&[ok(&panel), ok(&panel)], true),
+            Taint::None
+        );
+        assert_eq!(inherited_taint(&[ok(&panel), ok(&pw)], true), Taint::Secret);
+        assert_eq!(
+            inherited_taint(&[ok(&term), ok(&panel)], true),
+            Taint::Terminal
+        );
+        // A secret-labelled editable ancestor taints like in the walk.
+        assert_eq!(
+            inherited_taint(&[ok(&panel), ok(&labelled), ok(&panel)], true),
+            Taint::Secret
+        );
+        // The outermost taint wins, as in the walk.
+        assert_eq!(inherited_taint(&[ok(&pw), ok(&term)], true), Taint::Secret);
+        assert_eq!(
+            inherited_taint(&[ok(&panel), ok(&labelled), ok(&term)], true),
+            child_taint(
+                child_taint(child_taint(Taint::None, &panel), &labelled),
+                &term
+            )
+        );
+        // A read error or a chain that did not reach the window: strictest.
+        assert_eq!(inherited_taint(&[ok(&panel), None], true), Taint::Terminal);
+        assert_eq!(inherited_taint(&[None, ok(&panel)], true), Taint::Terminal);
+        assert_eq!(inherited_taint(&[ok(&panel)], false), Taint::Terminal);
+        assert_eq!(inherited_taint(&[], false), Taint::Terminal);
+    }
+
+    #[test]
+    fn child_list_completeness() {
+        // (ChildCount, slots, refs read on the root's bus)
+        assert!(child_list_complete(Some(3), 10, 3));
+        assert!(child_list_complete(Some(3), 2, 2)); // the budget cut it: truncated, not missed
+        assert!(child_list_complete(Some(2), 10, 3)); // grew since ChildCount
+        assert!(!child_list_complete(Some(3), 10, 2)); // short reply, null ref or failed read
+        assert!(!child_list_complete(None, 10, 0)); // ChildCount unreadable
+        assert!(child_list_complete(Some(0), 10, 0));
+        assert!(child_list_complete(Some(-1), 10, 0));
+    }
+
+    #[test]
+    fn secret_label_needs_the_description_only_for_text_like_nodes() {
+        let mut entry = facts(Role::Entry, &[]);
+        entry.text_iface = true;
+        assert!(label_can_redact(&entry));
+        assert!(label_can_redact(&facts(Role::Panel, &[state::EDITABLE])));
+        let mut panel = facts(Role::Panel, &[]);
+        panel.editable_text_iface = true;
+        assert!(label_can_redact(&panel));
+        assert!(!label_can_redact(&facts(Role::Button, &[])));
+        assert!(!label_can_redact(&facts(Role::Slider, &[])));
     }
 
     #[test]
