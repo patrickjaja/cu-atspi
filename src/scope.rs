@@ -73,6 +73,14 @@ pub fn same_bus(scope: &Scope, element: &ObjRef) -> bool {
 
 /// Walk `Parent` from `element` (at most [`MAX_PARENT_STEPS`]) until the
 /// scoped window path is reached on the same bus.
+///
+/// A null reference before the window is reached means the object was
+/// detached from the tree (GTK 3 keeps a destroyed widget's accessible on the
+/// bus with a null Parent and no `defunct` state): [`ScopeCheck::Gone`], so the
+/// caller answers `stale_element` and sends nothing. Only the application
+/// root's own null parent ends a chain [`ScopeCheck::Outside`] (the chain
+/// went through another window). Either answer acts on nothing, so an app
+/// that fakes a null Parent only gets "list the window again".
 pub async fn reaches_window<F, Fut>(scope: &Scope, element: &ObjRef, parent: F) -> ScopeCheck
 where
     F: Fn(ObjRef) -> Fut,
@@ -81,13 +89,18 @@ where
     if !same_bus(scope, element) {
         return ScopeCheck::Outside;
     }
+    if element.is_null() {
+        return ScopeCheck::Gone;
+    }
     let mut cur = element.clone();
     for _ in 0..=MAX_PARENT_STEPS {
         if cur.path == scope.window_path {
             return ScopeCheck::Inside;
         }
+        let at_root = cur.path == crate::bus::ROOT_PATH;
         match parent(cur).await {
             Ok(p) if !p.is_null() && p.bus == scope.bus => cur = p,
+            Ok(p) if p.is_null() && !at_root => return ScopeCheck::Gone,
             Ok(_) => return ScopeCheck::Outside,
             Err(CallError::Gone(_)) => return ScopeCheck::Gone,
             Err(_) => return ScopeCheck::Outside,
@@ -171,6 +184,11 @@ mod tests {
                 r("", "/org/a11y/atspi/null"),
             ),
             ("/loop", r(":1.3", "/loop")),
+            // A destroyed widget still on the bus: GTK 3 clears its Parent.
+            ("/detached", r(":1.3", "/org/a11y/atspi/null")),
+            ("/in-detached", r(":1.3", "/detached")),
+            // A null reference with an empty bus name, as some toolkits send.
+            ("/orphan", r("", "/org/a11y/atspi/null")),
         ]
         .into();
         let parent = |o: ObjRef| {
@@ -200,6 +218,23 @@ mod tests {
             );
             assert_eq!(
                 reaches_window(&scope, &r(":1.3", "/vanished"), parent).await,
+                ScopeCheck::Gone
+            );
+            for detached in ["/detached", "/in-detached", "/orphan"] {
+                assert_eq!(
+                    reaches_window(&scope, &r(":1.3", detached), parent).await,
+                    ScopeCheck::Gone,
+                    "{detached}"
+                );
+            }
+            // The application root's null parent is the top of every chain:
+            // a chain through another window ends there, Outside.
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/w2"), parent).await,
+                ScopeCheck::Outside
+            );
+            assert_eq!(
+                reaches_window(&scope, &r(":1.3", "/org/a11y/atspi/null"), parent).await,
                 ScopeCheck::Gone
             );
         });

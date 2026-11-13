@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """GTK3 window for the live AT-SPI test. Prints READY, CLICKED, TEXT:<value>,
-RENAMED, TWIN, LATE,
+RENAMED, TWIN, LATE, REPLACED,
 AGREE:<bool>, EXPANDED:<bool>, SELECTED:<row>, VALUE:<number>."""
 import sys
 
@@ -111,6 +111,27 @@ inner.pack_start(Gtk.Button(label="Bottom row"), False, False, 0)
 scroller.add(inner)
 right.pack_start(scroller, False, False, 0)
 box.pack_start(Gtk.Label(label="Status: ready"), False, False, 0)
+
+
+def replace_press(*_):
+    # Destroy "Press me" and put an equal button (same label and accessible
+    # id) in its place: the old ref stays on the bus, detached (null Parent).
+    global button
+    pos = box.child_get_property(button, "position")
+    button.destroy()
+    button = Gtk.Button(label="Press me")
+    button.connect("clicked", lambda *_: say("CLICKED"))
+    if hasattr(button.get_accessible(), "set_accessible_id"):
+        button.get_accessible().set_accessible_id("press-me")
+    box.pack_start(button, False, False, 0)
+    box.reorder_child(button, pos)
+    button.show()
+    say("REPLACED")
+
+
+swap = Gtk.Button(label="Swap the first button")
+swap.connect("clicked", replace_press)
+box.pack_start(swap, False, False, 0)
 
 
 

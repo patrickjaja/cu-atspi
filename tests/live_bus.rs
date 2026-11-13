@@ -265,6 +265,7 @@ fn live_enable_find_act_restore() {
     deadline_skeleton_root(&hint, &result);
     ensure_scroll_set_value(&fixture, &hint);
     wait_for_late_button();
+    detached_widget(&fixture, &hint);
 
     // Stale after the app quits.
     let stale_ref = button.element_ref.clone();
@@ -724,6 +725,48 @@ fn ensure_scroll_set_value(fixture: &Fixture, hint: &WindowHint) {
     // The combo box is listed; ensure-* on it is planned, not asserted here
     // (an open GTK popup would grab the X server for the rest of the test).
     assert!(r.elements.iter().any(|e| e.role == "combo box"));
+}
+
+/// A destroyed widget whose accessible stays on the bus with a null Parent
+/// (GTK 3) is gone: stale_element, nothing sent; its replacement is listed
+/// under a new ref with the same accessible id.
+fn detached_widget(fixture: &Fixture, hint: &WindowHint) {
+    let r = find(&FindRequest {
+        window: hint.clone(),
+        ..Default::default()
+    });
+    let old = by_name(&r, "Press me").clone();
+    let swap = by_name(&r, "Swap the first button");
+    let swapped = ok_result(act(swap, &r.scope, Action::Click, Some(expect_of(swap))));
+    assert_eq!(swapped.ok, Some(true), "{swapped:?}");
+    fixture.expect("REPLACED", Duration::from_secs(5));
+
+    let (reason, u) = refused(act(&old, &r.scope, Action::Click, Some(expect_of(&old))));
+    assert_eq!(reason, Reason::StaleElement, "{u:?}");
+    assert_eq!(
+        u.delivery,
+        Some(Delivery::NotSent),
+        "checked before sending"
+    );
+    let rooted = blocking::find(&FindRequest {
+        window: hint.clone(),
+        root_ref: Some(old.element_ref.clone()),
+        root_scope: Some(r.scope.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(rooted.reason(), Some(Reason::StaleElement));
+
+    let again = find(&FindRequest {
+        window: hint.clone(),
+        ..Default::default()
+    });
+    let new = by_name(&again, "Press me");
+    assert_ne!(new.element_ref, old.element_ref);
+    assert_eq!(new.accessible_id, old.accessible_id);
+    let clicked = ok_result(act(new, &again.scope, Action::Click, Some(expect_of(new))));
+    assert_eq!(clicked.ok, Some(true), "{clicked:?}");
+    fixture.expect("CLICKED", Duration::from_secs(5));
 }
 
 /// A fresh fixture: poll with --deadline-ms until the late button shows up.
