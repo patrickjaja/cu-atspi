@@ -79,6 +79,12 @@ const CLICK_ACTIONS: &[&str] = &[
     "click", "press", "activate", "jump", "toggle", "showmenu", "open",
 ];
 
+/// The click-like fallback of `ensure-expanded` / `-collapsed` / `-selected`.
+/// On a row, cell or item `activate`, `jump` or `open` run its default
+/// action (open the file, follow the link), so the fallback is limited to
+/// these names on button-like roles.
+const BUTTON_CLICK_ACTIONS: &[&str] = &["click", "press", "showmenu"];
+
 fn position_of(names: &[String], wanted: &[&str]) -> Option<usize> {
     let lower: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
     wanted
@@ -89,6 +95,71 @@ fn position_of(names: &[String], wanted: &[&str]) -> Option<usize> {
 /// Index of the first click-like action, by priority of `CLICK_ACTIONS`.
 pub fn pick_click_action(names: &[String]) -> Option<usize> {
     position_of(names, CLICK_ACTIONS)
+}
+
+/// Roles whose click opens or picks them like a button: the only roles the
+/// expand / collapse / select fallback acts on.
+fn button_like(role: Role) -> bool {
+    matches!(
+        role,
+        Role::ComboBox | Role::Button | Role::ToggleButton | Role::Menu | Role::MenuItem
+    )
+}
+
+/// Rows, cells and items: `open` / `close` there are their default action,
+/// not a popup.
+fn row_like(role: Role) -> bool {
+    matches!(
+        role,
+        Role::ListItem
+            | Role::TreeItem
+            | Role::TableCell
+            | Role::TableRow
+            | Role::TableColumnHeader
+            | Role::TableRowHeader
+            | Role::ColumnHeader
+            | Role::RowHeader
+    )
+}
+
+/// `click` / `press` / `ShowMenu` on a button-like element; GTK 3's
+/// expander (a toggle button) and push buttons also by `activate`.
+fn button_fallback(role: Role, names: &[String]) -> Option<usize> {
+    if !button_like(role) {
+        return None;
+    }
+    position_of(names, BUTTON_CLICK_ACTIONS).or_else(|| {
+        matches!(role, Role::Button | Role::ToggleButton)
+            .then(|| position_of(names, &["activate"]))
+            .flatten()
+    })
+}
+
+/// Action names that do exactly what the goal asks (Chromium and Firefox
+/// name the action after its effect: `check` / `uncheck`, `expand` /
+/// `collapse`, `open` / `close`, `select`). The opposite one never counts.
+fn goal_names(goal: Goal, role: Role, states: &States) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = match goal {
+        Goal::Checked => vec!["check"],
+        Goal::Unchecked => vec!["uncheck"],
+        Goal::Selected => vec!["select"],
+        Goal::Expanded => vec!["expand", "expand or contract"],
+        Goal::Collapsed => vec!["collapse", "expand or contract"],
+    };
+    if !row_like(role) {
+        match goal {
+            Goal::Expanded => out.push("open"),
+            Goal::Collapsed => out.push("close"),
+            _ => {}
+        }
+    }
+    // Qt: "Toggle" on an expandable item; on a checkable one it would flip
+    // the check box instead. A toggle button's toggle is its expander.
+    let toggle_checks = checkable(role, states) && role != Role::ToggleButton;
+    if matches!(goal, Goal::Expanded | Goal::Collapsed) && !toggle_checks {
+        out.push("toggle");
+    }
+    out
 }
 
 pub fn checkable(role: Role, states: &States) -> bool {
@@ -103,7 +174,7 @@ pub fn checkable(role: Role, states: &States) -> bool {
         )
 }
 
-/// `indeterminate` counts as not checked.
+/// `ensure-checked`'s goal: `checked` set and `indeterminate` not.
 pub fn is_checked(states: &States) -> bool {
     states.has(state::CHECKED) && !states.has(state::INDETERMINATE)
 }
@@ -122,7 +193,9 @@ pub fn selectable(states: &States) -> bool {
 pub fn goal_reached(goal: Goal, states: &States) -> bool {
     match goal {
         Goal::Checked => is_checked(states),
-        Goal::Unchecked => !is_checked(states),
+        // `checked` not set, indeterminate or not: a checked + indeterminate
+        // box is not unchecked yet.
+        Goal::Unchecked => !states.has(state::CHECKED),
         Goal::Expanded => states.has(state::EXPANDED),
         Goal::Collapsed => !states.has(state::EXPANDED),
         Goal::Selected => states.has(state::SELECTED),
@@ -144,7 +217,9 @@ fn ensure(goal: Goal, i: &PlanInput) -> Step {
                     "A radio button is unchecked by checking another one of its group.",
                 );
             }
-            match pick_click_action(i.actions) {
+            match position_of(i.actions, &goal_names(goal, role, &i.states))
+                .or_else(|| pick_click_action(i.actions))
+            {
                 Some(idx) => Step::DoAction(idx),
                 None => Step::Unsupported("The element has no click-like action."),
             }
@@ -159,14 +234,13 @@ fn ensure(goal: Goal, i: &PlanInput) -> Step {
             if role == Role::ComboBox && i.qt && !i.x11 {
                 return Step::RequiresInput;
             }
-            let direct: &[&str] = if goal == Goal::Expanded {
-                &["expand", "toggle"]
-            } else {
-                &["collapse", "toggle"]
-            };
-            match position_of(i.actions, direct).or_else(|| pick_click_action(i.actions)) {
+            match position_of(i.actions, &goal_names(goal, role, &i.states))
+                .or_else(|| button_fallback(role, i.actions))
+            {
                 Some(idx) => Step::DoAction(idx),
-                None => Step::Unsupported("The element has no expand, collapse or click action."),
+                None => Step::Unsupported(
+                    "The element has no expand or collapse action, and it is not a button whose click would do it.",
+                ),
             }
         }
         Goal::Selected => {
@@ -179,7 +253,9 @@ fn ensure(goal: Goal, i: &PlanInput) -> Step {
             if i.parent_selection {
                 return Step::SelectChild;
             }
-            match pick_click_action(i.actions) {
+            match position_of(i.actions, &goal_names(goal, role, &i.states))
+                .or_else(|| button_fallback(role, i.actions))
+            {
                 Some(idx) => Step::DoAction(idx),
                 None => Step::Unsupported(
                     "Neither the element's container nor the element itself offers a way to select it.",
@@ -295,15 +371,26 @@ mod tests {
             // Already in the goal state: nothing is sent.
             (CK, input(Role::CheckBox, &[CHECKED], &click), Step::NoOp),
             (UN, input(Role::CheckBox, &[], &click), Step::NoOp),
-            // indeterminate is not checked.
+            // Checked means checked and not indeterminate; unchecked means
+            // the checked bit is not set, indeterminate or not.
             (
                 CK,
                 input(Role::CheckBox, &[CHECKED, INDETERMINATE], &click),
                 Step::DoAction(0),
             ),
             (
+                CK,
+                input(Role::CheckBox, &[INDETERMINATE], &click),
+                Step::DoAction(0),
+            ),
+            (
                 UN,
                 input(Role::CheckBox, &[CHECKED, INDETERMINATE], &click),
+                Step::DoAction(0),
+            ),
+            (
+                UN,
+                input(Role::CheckBox, &[INDETERMINATE], &click),
                 Step::NoOp,
             ),
             (CK, input(Role::CheckBox, &[], &click), Step::DoAction(0)),
@@ -383,7 +470,12 @@ mod tests {
                 input(Role::ToggleButton, &[EXPANDED], &toggle),
                 Step::DoAction(0),
             ),
-            // Fallback: a click-like action.
+            // Fallback on a button: GTK 3's expander has only "activate".
+            (
+                E,
+                input(Role::ToggleButton, &[EXPANDABLE], &click),
+                Step::DoAction(0),
+            ),
             (
                 E,
                 input(Role::Button, &[EXPANDABLE], &click),
@@ -403,6 +495,177 @@ mod tests {
         assert!(unsupported(&plan(
             E,
             &input(Role::TreeItem, &[EXPANDABLE], &none)
+        )));
+    }
+
+    #[test]
+    fn expand_never_activates_rows_cells_or_items() {
+        // GTK 3 tree view cell: the direct "expand or contract".
+        let cell = names(&["expand or contract", "edit", "activate"]);
+        assert_eq!(
+            plan(E, &input(Role::TableCell, &[EXPANDABLE], &cell)),
+            Step::DoAction(0)
+        );
+        assert_eq!(
+            plan(C, &input(Role::TableCell, &[EXPANDABLE, EXPANDED], &cell)),
+            Step::DoAction(0)
+        );
+        // Qt checkable + expandable item with only "Toggle": toggling would
+        // flip the check box, so no way to expand it.
+        let toggle = names(&["Toggle"]);
+        for kind in [E, C] {
+            let bits: &[u32] = if kind == E {
+                &[CHECKABLE, EXPANDABLE]
+            } else {
+                &[CHECKABLE, EXPANDABLE, EXPANDED]
+            };
+            assert!(unsupported(&plan(
+                kind,
+                &input(Role::TreeItem, bits, &toggle)
+            )));
+        }
+        // Not checkable: toggle is the expander.
+        assert_eq!(
+            plan(E, &input(Role::TreeItem, &[EXPANDABLE], &toggle)),
+            Step::DoAction(0)
+        );
+        // Rows, cells and items never fall back to a click-like action.
+        for role in [
+            Role::TreeItem,
+            Role::ListItem,
+            Role::TableCell,
+            Role::TableRow,
+        ] {
+            for acts in [
+                &["activate"][..],
+                &["jump"][..],
+                &["open"][..],
+                &["click"][..],
+                &["press"][..],
+                &["ShowMenu"][..],
+            ] {
+                let a = names(acts);
+                assert!(
+                    unsupported(&plan(E, &input(role, &[EXPANDABLE], &a))),
+                    "{role:?} {acts:?}"
+                );
+                assert!(
+                    unsupported(&plan(C, &input(role, &[EXPANDABLE, EXPANDED], &a))),
+                    "{role:?} {acts:?}"
+                );
+            }
+        }
+        // A button-like element falls back to click / press / ShowMenu only.
+        for role in [
+            Role::ComboBox,
+            Role::Button,
+            Role::ToggleButton,
+            Role::Menu,
+            Role::MenuItem,
+        ] {
+            let plan_e = |acts: &[&str]| plan(E, &input(role, &[EXPANDABLE], &names(acts)));
+            assert_eq!(
+                plan_e(&["SetFocus", "Press"]),
+                Step::DoAction(1),
+                "{role:?}"
+            );
+            assert_eq!(plan_e(&["click"]), Step::DoAction(0), "{role:?}");
+            assert_eq!(plan_e(&["ShowMenu"]), Step::DoAction(0), "{role:?}");
+            assert!(unsupported(&plan_e(&["jump"])), "{role:?}");
+        }
+        // "activate" only on a push or toggle button (GTK 3 expander), never on a menu item.
+        let act = names(&["activate"]);
+        assert!(unsupported(&plan(
+            E,
+            &input(Role::MenuItem, &[EXPANDABLE], &act)
+        )));
+        assert!(unsupported(&plan(
+            E,
+            &input(Role::ComboBox, &[EXPANDABLE], &act)
+        )));
+    }
+
+    #[test]
+    fn goal_aware_action_names() {
+        // Chromium / Firefox name the action after what it does.
+        let check = names(&["check"]);
+        let uncheck = names(&["uncheck"]);
+        assert_eq!(
+            plan(CK, &input(Role::CheckBox, &[], &check)),
+            Step::DoAction(0)
+        );
+        assert_eq!(
+            plan(UN, &input(Role::CheckBox, &[CHECKED], &uncheck)),
+            Step::DoAction(0)
+        );
+        // Never the opposite one.
+        assert!(unsupported(&plan(
+            CK,
+            &input(Role::CheckBox, &[CHECKED, INDETERMINATE], &uncheck)
+        )));
+        assert!(unsupported(&plan(
+            UN,
+            &input(Role::CheckBox, &[CHECKED, INDETERMINATE], &check)
+        )));
+        // Case-insensitive, and preferred over a generic click.
+        assert_eq!(
+            plan(CK, &input(Role::CheckBox, &[], &names(&["click", "Check"]))),
+            Step::DoAction(1)
+        );
+        let sel = names(&["Select"]);
+        assert_eq!(
+            plan(SEL, &input(Role::ListItem, &[SELECTABLE], &sel)),
+            Step::DoAction(0)
+        );
+        assert_eq!(
+            plan(
+                E,
+                &input(Role::TreeItem, &[EXPANDABLE], &names(&["Expand"]))
+            ),
+            Step::DoAction(0)
+        );
+        assert_eq!(
+            plan(
+                C,
+                &input(
+                    Role::TreeItem,
+                    &[EXPANDABLE, EXPANDED],
+                    &names(&["collapse"])
+                )
+            ),
+            Step::DoAction(0)
+        );
+        // Firefox combo box: open / close.
+        let oc = names(&["close", "open"]);
+        assert_eq!(
+            plan(E, &input(Role::ComboBox, &[EXPANDABLE], &oc)),
+            Step::DoAction(1)
+        );
+        assert_eq!(
+            plan(C, &input(Role::ComboBox, &[EXPANDABLE, EXPANDED], &oc)),
+            Step::DoAction(0)
+        );
+        // The opposite name is never used.
+        assert!(unsupported(&plan(
+            E,
+            &input(
+                Role::ComboBox,
+                &[EXPANDABLE],
+                &names(&["close", "collapse"])
+            )
+        )));
+        assert!(unsupported(&plan(
+            C,
+            &input(
+                Role::ComboBox,
+                &[EXPANDABLE, EXPANDED],
+                &names(&["open", "expand"])
+            )
+        )));
+        // open / close on a row or item would run its default action.
+        assert!(unsupported(&plan(
+            E,
+            &input(Role::TreeItem, &[EXPANDABLE], &names(&["open"]))
         )));
     }
 
@@ -442,7 +705,31 @@ mod tests {
         i.parent_selection = true;
         assert_eq!(plan(SEL, &i), Step::SelectChild);
         i.parent_selection = false;
-        assert_eq!(plan(SEL, &i), Step::DoAction(0));
+        // A row's click-like action is not a way to select it.
+        assert!(unsupported(&plan(SEL, &i)));
+        for acts in [
+            &["activate"][..],
+            &["jump"][..],
+            &["open"][..],
+            &["press"][..],
+        ] {
+            assert!(unsupported(&plan(
+                SEL,
+                &input(Role::ListItem, &[SELECTABLE], &names(acts))
+            )));
+            assert!(unsupported(&plan(
+                SEL,
+                &input(Role::TableCell, &[SELECTABLE], &names(acts))
+            )));
+        }
+        // A button-like element: click / press / ShowMenu.
+        assert_eq!(
+            plan(
+                SEL,
+                &input(Role::MenuItem, &[SELECTABLE], &names(&["click"]))
+            ),
+            Step::DoAction(0)
+        );
         assert!(unsupported(&plan(
             SEL,
             &input(Role::ListItem, &[SELECTABLE], &none)
@@ -474,6 +761,11 @@ mod tests {
         assert!(goal_reached(Goal::Checked, &s(&[CHECKED])));
         assert!(!goal_reached(Goal::Checked, &s(&[CHECKED, INDETERMINATE])));
         assert!(goal_reached(Goal::Unchecked, &s(&[INDETERMINATE])));
+        assert!(!goal_reached(
+            Goal::Unchecked,
+            &s(&[CHECKED, INDETERMINATE])
+        ));
+        assert!(goal_reached(Goal::Unchecked, &s(&[])));
         assert!(goal_reached(Goal::Expanded, &s(&[EXPANDED])));
         assert!(!goal_reached(Goal::Collapsed, &s(&[EXPANDED, COLLAPSED])));
         assert!(goal_reached(Goal::Collapsed, &s(&[])));
