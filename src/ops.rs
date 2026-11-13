@@ -279,7 +279,7 @@ async fn read_states(ax: &Ax, obj: &ObjRef) -> R2<States> {
 async fn try_read_name(ax: &Ax, obj: &ObjRef) -> R2<String> {
     bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Name")
         .await
-        .map(|s| s.trim().to_string())
+        .map(|s| walk::cap_label(s.trim().to_string()))
 }
 
 async fn read_name(ax: &Ax, obj: &ObjRef) -> String {
@@ -287,16 +287,19 @@ async fn read_name(ax: &Ax, obj: &ObjRef) -> String {
 }
 
 /// `Accessible.AccessibleId` (at-spi2-core >= 2.34); `None` when missing.
+/// Name, description and id are capped ([`walk::cap_label`]) as they are
+/// read, so identity counting and `--expect-json` see what `find` prints.
 async fn read_accessible_id(ax: &Ax, obj: &ObjRef) -> Option<String> {
     bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "AccessibleId")
         .await
         .ok()
+        .map(walk::cap_label)
 }
 
 async fn try_read_description(ax: &Ax, obj: &ObjRef) -> R2<String> {
     bus::acc_prop::<String>(ax, obj, ACCESSIBLE, "Description")
         .await
-        .map(|s| s.trim().to_string())
+        .map(|s| walk::cap_label(s.trim().to_string()))
 }
 
 async fn read_description(ax: &Ax, obj: &ObjRef) -> String {

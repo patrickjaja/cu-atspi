@@ -46,6 +46,27 @@ pub fn find_limits(deadline_ms: Option<u64>) -> FindLimits {
         }
     }
 }
+/// Longest name, description and accessible id kept (bytes, marker included).
+pub const MAX_LABEL_BYTES: usize = 4096;
+/// Appended where a label was cut.
+pub const LABEL_CUT_MARKER: &str = "...";
+
+/// Cap a name, description or accessible id at [`MAX_LABEL_BYTES`], cut on
+/// a char boundary with [`LABEL_CUT_MARKER`]. Applied when the value is
+/// read, before identity counting and the `--expect-json` comparison.
+pub fn cap_label(mut label: String) -> String {
+    if label.len() <= MAX_LABEL_BYTES {
+        return label;
+    }
+    let mut end = MAX_LABEL_BYTES - LABEL_CUT_MARKER.len();
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    label.truncate(end);
+    label.push_str(LABEL_CUT_MARKER);
+    label
+}
+
 /// Longest value preview we return.
 pub const VALUE_PREVIEW_CHARS: usize = 200;
 
@@ -789,6 +810,27 @@ mod tests {
         assert!(label_can_redact(&panel));
         assert!(!label_can_redact(&facts(Role::Button, &[])));
         assert!(!label_can_redact(&facts(Role::Slider, &[])));
+    }
+
+    #[test]
+    fn labels_are_capped_on_a_char_boundary() {
+        assert_eq!(cap_label("Save".into()), "Save");
+        let exact = "x".repeat(MAX_LABEL_BYTES);
+        assert_eq!(cap_label(exact.clone()), exact);
+        let long = cap_label("x".repeat(MAX_LABEL_BYTES + 1));
+        assert_eq!(long.len(), MAX_LABEL_BYTES);
+        assert!(long.ends_with(LABEL_CUT_MARKER));
+        // A multi-byte char across the cut is dropped whole.
+        let wide = cap_label(format!(
+            "{}\u{20ac}\u{20ac}",
+            "x".repeat(MAX_LABEL_BYTES - 4)
+        ));
+        assert!(wide.len() <= MAX_LABEL_BYTES);
+        assert!(wide.ends_with(LABEL_CUT_MARKER));
+        assert!(!wide.contains('\u{fffd}'));
+        // Capping is deterministic, so find output and a later expect agree.
+        let huge = "\u{e9}".repeat(10_000);
+        assert_eq!(cap_label(huge.clone()), cap_label(huge));
     }
 
     #[test]

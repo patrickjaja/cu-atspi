@@ -145,11 +145,20 @@ pub struct ActionRequest {
     pub x11: bool,
 }
 
-fn read_all(mut stdin: impl Read) -> Result<Vec<u8>, RequestError> {
+/// Largest `ax-action` stdin accepted (raw `set-text` text or the
+/// `--expect-json` object).
+pub const MAX_STDIN_BYTES: usize = 16 << 20;
+
+/// Reads at most [`MAX_STDIN_BYTES`] + 1 bytes; more is an `Io` error (exit 1).
+fn read_all(stdin: impl Read) -> Result<Vec<u8>, RequestError> {
     let mut bytes = Vec::new();
     stdin
+        .take(MAX_STDIN_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| RequestError::Io(format!("failed to read stdin: {e}")))?;
+    if bytes.len() > MAX_STDIN_BYTES {
+        return Err(RequestError::Io("stdin is larger than 16 MiB".into()));
+    }
     Ok(bytes)
 }
 
@@ -555,6 +564,29 @@ mod tests {
         let e = action_from_stdin(ActionKind::SetText, &[0xff, 0xfe][..]).unwrap_err();
         assert!(e.is_usage());
         assert!(!e.to_string().contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn stdin_is_capped_at_16_mib() {
+        let at_cap = || std::io::repeat(b'a').take(MAX_STDIN_BYTES as u64);
+        let over = || std::io::repeat(b'a').take(MAX_STDIN_BYTES as u64 + 1);
+        match action_from_stdin(ActionKind::SetText, at_cap()).unwrap() {
+            Action::SetText(t) => assert_eq!(t.len(), MAX_STDIN_BYTES),
+            other => panic!("{other:?}"),
+        }
+        let e = action_from_stdin(ActionKind::SetText, over()).unwrap_err();
+        assert!(!e.is_usage(), "{e}");
+        // Endless stdin: stops after the cap instead of reading forever.
+        let e = action_from_stdin(ActionKind::SetText, std::io::repeat(b'a')).unwrap_err();
+        assert!(!e.is_usage());
+        let e = action_input(ActionKind::Click, true, over()).unwrap_err();
+        assert!(!e.is_usage());
+        // At the cap the JSON is parsed (and refused as JSON, not as size).
+        assert!(
+            action_input(ActionKind::Click, true, at_cap())
+                .unwrap_err()
+                .is_usage()
+        );
     }
 
     struct Boom;
