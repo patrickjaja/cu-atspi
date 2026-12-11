@@ -264,6 +264,7 @@ fn live_enable_find_act_restore() {
     identity_expect_window_ref(&fixture, &hint, &result);
     deadline_skeleton_root(&hint, &result);
     ensure_scroll_set_value(&fixture, &hint);
+    labelled_by_redaction(&fixture, &hint);
     wait_for_late_button();
     detached_widget(&fixture, &hint);
 
@@ -725,6 +726,133 @@ fn ensure_scroll_set_value(fixture: &Fixture, hint: &WindowHint) {
     // The combo box is listed; ensure-* on it is planned, not asserted here
     // (an open GTK popup would grab the X server for the rest of the test).
     assert!(r.elements.iter().any(|e| e.role == "combo box"));
+}
+
+fn by_id<'a>(r: &'a FindResult, id: &str) -> &'a Element {
+    r.elements
+        .iter()
+        .find(|e| e.accessible_id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("accessible id {id} not listed (needs ATK >= 2.34)"))
+}
+
+fn value_of(e: &Element) -> (Option<String>, bool) {
+    (e.value.clone(), e.value_redacted)
+}
+
+fn post_of(r: &cu_atspi::ActionResult) -> (Option<String>, bool) {
+    let post = r.post.as_ref().expect("post state");
+    (post.value.clone(), post.value_redacted)
+}
+
+const WITHHELD: (Option<String>, bool) = (None, true);
+
+/// find.redaction through `labelled-by`: a field whose accessible name is
+/// empty and whose mnemonic label looks secret is withheld exactly like a
+/// field with that label as its own name, in a whole-window walk, a rooted
+/// walk, `ax-action` post states and set-text; its anchored child inherits
+/// the taint. A field with a plain label stays readable.
+fn labelled_by_redaction(fixture: &Fixture, hint: &WindowHint) {
+    let r = find(&FindRequest {
+        window: hint.clone(),
+        ..Default::default()
+    });
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(!json.contains("must-not-leak"), "{json}");
+
+    // No name, no description, a plain text role: only the relation can
+    // make it a secret.
+    let code = by_id(&r, "code");
+    assert_eq!(
+        (
+            code.role.as_str(),
+            code.name.as_str(),
+            code.description.as_str()
+        ),
+        ("text", "", ""),
+        "{code:?}"
+    );
+    assert_eq!(value_of(code), WITHHELD, "{code:?}");
+    let named = by_id(&r, "named-code");
+    assert_eq!(named.name, "Security code");
+    assert_eq!(value_of(named), WITHHELD, "{named:?}");
+    let city = by_id(&r, "city");
+    assert_eq!((city.name.as_str(), city.role.as_str()), ("", "text"));
+    assert_eq!(value_of(city), (Some("Springfield".into()), false));
+    let recovery = by_id(&r, "recovery");
+    assert_eq!(recovery.name, "");
+    assert_eq!(value_of(recovery), WITHHELD, "{recovery:?}");
+    // The entry anchored in the labelled text view inherits its taint.
+    let note = by_id(&r, "note");
+    assert_eq!(note.name, "Note");
+    assert_eq!(value_of(note), WITHHELD, "{note:?}");
+
+    // --root-ref at the labelled text view: its child is still withheld.
+    let rooted = |root: &Element| {
+        let out = find(&FindRequest {
+            window: hint.clone(),
+            root_ref: Some(root.element_ref.clone()),
+            root_scope: Some(r.scope.clone()),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&out).unwrap();
+        assert!(!json.contains("must-not-leak"), "{json}");
+        out
+    };
+    assert_eq!(value_of(by_id(&rooted(recovery), "note")), WITHHELD);
+    // --root-ref under it (the anchored entry): nothing listed, nothing leaks.
+    assert!(rooted(note).elements.is_empty());
+    // --root-ref at the column that holds the fields: the whole-window answers.
+    let skeleton = find(&FindRequest {
+        window: hint.clone(),
+        skeleton: true,
+        ..Default::default()
+    });
+    let column = skeleton
+        .elements
+        .iter()
+        .filter(|e| code.path.starts_with(&e.path) && e.path.len() < code.path.len())
+        .max_by_key(|e| e.depth)
+        .expect("a listed container above the fields");
+    let in_column = rooted(column);
+    for id in ["code", "city", "named-code", "recovery", "note"] {
+        assert_eq!(
+            value_of(by_id(&in_column, id)),
+            value_of(by_id(&r, id)),
+            "{id}"
+        );
+    }
+
+    // ax-action: the post state of the labelled field is withheld like the
+    // named one's, and set-text treats both as secrets.
+    let scope = r.scope.as_str();
+    let focus = |e: &Element| ok_result(act(e, scope, Action::Focus, Some(expect_of(e))));
+    assert_eq!(post_of(&focus(code)), WITHHELD);
+    assert_eq!(post_of(&focus(named)), WITHHELD);
+    assert_eq!(post_of(&focus(note)), WITHHELD, "ancestor chain");
+    assert_eq!(post_of(&focus(city)), (Some("Springfield".into()), false));
+    let set = |e: &Element, text: &str| {
+        let out = ok_result(act(
+            e,
+            scope,
+            Action::SetText(text.into()),
+            Some(expect_of(e)),
+        ));
+        assert_eq!(out.ok, Some(true), "{out:?}");
+        out
+    };
+    let set_code = set(code, "1111");
+    fixture.expect("CODE:1111", Duration::from_secs(5));
+    let set_named = set(named, "2222");
+    fixture.expect("NAMED_CODE:2222", Duration::from_secs(5));
+    let set_note = set(note, "3333");
+    fixture.expect("NOTE:3333", Duration::from_secs(5));
+    for out in [&set_code, &set_named, &set_note] {
+        assert_eq!(post_of(out), WITHHELD, "{out:?}");
+    }
+    assert_eq!(set_code.method, set_named.method);
+    let set_city = set(city, "Shelbyville");
+    fixture.expect("CITY:Shelbyville", Duration::from_secs(5));
+    assert_eq!(post_of(&set_city), (Some("Shelbyville".into()), false));
 }
 
 /// A destroyed widget whose accessible stays on the bus with a null Parent

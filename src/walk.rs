@@ -156,6 +156,10 @@ pub struct NodeFacts {
     pub editable_text_iface: bool,
     pub text_iface: bool,
     pub value_iface: bool,
+    /// Names of the node's `labelled-by` targets (at most
+    /// [`MAX_LABEL_TARGETS`]). Read only where they can change the value
+    /// policy ([`wants_labels`]); empty otherwise.
+    pub labels: Vec<String>,
 }
 
 impl NodeFacts {
@@ -393,7 +397,9 @@ fn text_like(role: Role) -> bool {
 }
 
 /// What may be read as `value`. Password roles and secret-labelled editable
-/// fields are redacted; terminals are never read.
+/// fields are redacted; terminals are never read. A secret-labelled field
+/// is one whose name, description or one of whose `labelled-by` labels
+/// ([`NodeFacts::labels`]) looks like a secret.
 pub fn value_policy(n: &NodeFacts) -> ValuePolicy {
     let role = n.role();
     if role == Role::Terminal {
@@ -407,10 +413,27 @@ pub fn value_policy(n: &NodeFacts) -> ValuePolicy {
     if !wants_text && !n.value_iface {
         return ValuePolicy::Skip;
     }
-    if label_can_redact(n) && (looks_secret(&n.name) || looks_secret(&n.description)) {
+    if label_can_redact(n)
+        && (looks_secret(&n.name)
+            || looks_secret(&n.description)
+            || n.labels.iter().any(|l| looks_secret(l)))
+    {
         return ValuePolicy::Redacted;
     }
     ValuePolicy::Read
+}
+
+/// Most `labelled-by` targets whose names are read for one node; the
+/// relation set's later targets are not consulted.
+pub const MAX_LABEL_TARGETS: usize = 4;
+
+/// Can the node's `labelled-by` labels change its [`value_policy`]? Only
+/// where its own name or description could ([`label_can_redact`]) and the
+/// value would otherwise be read: not when it is already redacted (password
+/// role, secret name or description) or has nothing to read. Only then are
+/// the relation set and the targets' names read.
+pub fn wants_labels(n: &NodeFacts) -> bool {
+    label_can_redact(n) && value_policy(n) == ValuePolicy::Read
 }
 
 /// Inherited redaction: descendants of a secret or terminal node are
@@ -455,8 +478,9 @@ pub fn inherited_taint(chain: &[Option<NodeFacts>], reached: bool) -> Taint {
     taint
 }
 
-/// May the name or description make this node a secret ([`value_policy`])?
-/// Only then must the description be read for redaction.
+/// May the name, description or `labelled-by` labels make this node a
+/// secret ([`value_policy`])? Only then must the description be read for
+/// redaction (and the labels, see [`wants_labels`]).
 pub fn label_can_redact(n: &NodeFacts) -> bool {
     n.states.has(state::EDITABLE) || n.editable_text_iface || text_like(n.role())
 }
@@ -852,6 +876,88 @@ mod tests {
         for label in READABLE_LABELS {
             assert!(!looks_secret(label), "should read: {label:?}");
         }
+    }
+
+    fn unnamed_entry() -> NodeFacts {
+        let mut entry = facts(Role::Entry, &[state::EDITABLE, state::FOCUSABLE]);
+        entry.text_iface = true;
+        entry.editable_text_iface = true;
+        entry
+    }
+
+    #[test]
+    fn labelled_by_names_redact_like_the_own_name() {
+        let mut entry = unnamed_entry();
+        assert!(wants_labels(&entry), "an unnamed field asks for its labels");
+        assert_eq!(value_policy(&entry), ValuePolicy::Read);
+
+        entry.labels = vec!["Security code:".into()];
+        assert_eq!(value_policy(&entry), ValuePolicy::Redacted);
+        assert_eq!(value_policy_in(&entry, Taint::None), ValuePolicy::Redacted);
+        // Descendant taint and the ancestor rule follow, as for a secret name.
+        assert_eq!(child_taint(Taint::None, &entry), Taint::Secret);
+        let panel = facts(Role::Panel, &[]);
+        assert_eq!(
+            inherited_taint(&[Some(panel.clone()), Some(entry.clone())], true),
+            Taint::Secret
+        );
+
+        entry.labels = vec!["City".into()];
+        assert_eq!(value_policy(&entry), ValuePolicy::Read);
+        assert_eq!(child_taint(Taint::None, &entry), Taint::None);
+
+        // Several labels: one secret one is enough.
+        entry.labels = vec!["Card".into(), "CVV".into(), "Expiry".into()];
+        assert_eq!(value_policy(&entry), ValuePolicy::Redacted);
+        entry.labels = vec!["Street".into(), "City".into()];
+        assert_eq!(value_policy(&entry), ValuePolicy::Read);
+
+        // Same answer as the same text in the field's own name.
+        for label in ["Password", "PIN", "API key", "Name", ""] {
+            let mut by_label = unnamed_entry();
+            by_label.labels = vec![label.to_string()];
+            let mut by_name = unnamed_entry();
+            by_name.name = label.to_string();
+            assert_eq!(value_policy(&by_label), value_policy(&by_name), "{label:?}");
+        }
+    }
+
+    #[test]
+    fn labels_only_matter_where_the_own_name_could_redact() {
+        // Not editable and not text-like: a label changes nothing, so it is
+        // never asked for.
+        let mut pin = facts(Role::Button, &[]);
+        pin.n_actions = 1;
+        assert!(!wants_labels(&pin));
+        pin.labels = vec!["PIN".into()];
+        assert_eq!(value_policy(&pin), ValuePolicy::Skip);
+        let mut slider = facts(Role::Slider, &[]);
+        slider.value_iface = true;
+        assert!(!wants_labels(&slider));
+        slider.labels = vec!["Secret level".into()];
+        assert_eq!(value_policy(&slider), ValuePolicy::Read);
+        let mut label = facts(Role::Label, &[]);
+        label.text_iface = true;
+        assert!(!wants_labels(&label));
+
+        // Already redacted by the own name, description or role, or nothing
+        // to read: the labels are not needed.
+        let mut named = unnamed_entry();
+        named.name = "Password".into();
+        assert!(!wants_labels(&named));
+        assert_eq!(value_policy(&named), ValuePolicy::Redacted);
+        let mut described = unnamed_entry();
+        described.description = "Your API key".into();
+        assert!(!wants_labels(&described));
+        assert!(!wants_labels(&facts(
+            Role::PasswordText,
+            &[state::EDITABLE]
+        )));
+        let mut term = facts(Role::Terminal, &[state::EDITABLE]);
+        term.text_iface = true;
+        assert!(!wants_labels(&term));
+        // An editable panel without Text or Value interface has no value.
+        assert!(!wants_labels(&facts(Role::Panel, &[state::EDITABLE])));
     }
 
     #[test]

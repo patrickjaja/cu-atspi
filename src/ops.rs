@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use atspi_common::Role;
+use atspi_common::{RelationType, Role};
 use futures_util::StreamExt;
 use futures_util::stream;
 use tokio::time::Instant;
@@ -306,7 +306,76 @@ async fn read_description(ax: &Ax, obj: &ObjRef) -> String {
     try_read_description(ax, obj).await.unwrap_or_default()
 }
 
-/// Everything the redaction rules look at, or `None` when any read fails.
+/// `labelled-by` in AT-SPI's numbering (`AtspiRelationType`), which
+/// `GetRelationSet` reports (ATK numbers its relations differently).
+const LABELLED_BY: u32 = RelationType::LabelledBy as u32;
+
+/// One entry of `Accessible.GetRelationSet` (`a(ua(so))`): type, targets.
+type WireRelation = (u32, Vec<WireRef>);
+
+/// The first [`walk::MAX_LABEL_TARGETS`] `labelled-by` targets, in the
+/// relation set's order, without null refs and the node itself.
+fn label_targets(relations: Vec<WireRelation>, own: &ObjRef) -> Vec<ObjRef> {
+    relations
+        .into_iter()
+        .filter(|(kind, _)| *kind == LABELLED_BY)
+        .flat_map(|(_, targets)| targets)
+        .map(ObjRef::from_wire)
+        .filter(|t| !t.is_null() && t != own)
+        .take(walk::MAX_LABEL_TARGETS)
+        .collect()
+}
+
+/// The `labelled-by` labels of one node ([`read_labels`]).
+struct Labels {
+    /// Every target name that could be read (capped like a name).
+    names: Vec<String>,
+    /// The relation set and every target's name were read.
+    complete: bool,
+}
+
+/// The names of `obj`'s `labelled-by` targets, for [`NodeFacts::labels`].
+/// Read only where they can change the value policy
+/// ([`walk::wants_labels`] on `facts`); elsewhere nothing is sent and the
+/// answer is empty and complete. Then: one `GetRelationSet`, and one `Name`
+/// read per target (a target may be on another bus name), at most
+/// [`walk::MAX_LABEL_TARGETS`] of them, in parallel. These reads are not
+/// nodes of the walk: they use no node budget, and the walk's deadline
+/// covers them (a batch it cuts off lists none of its nodes).
+///
+/// A failed read leaves `complete` false, keeping the names that were read
+/// (a secret one still redacts). Callers treat an incomplete answer the way
+/// they treat an unreadable name or description: the walk and the acted-on
+/// element's own facts as no further labels (an unreadable `Name` or
+/// `Description` reads as empty there too), so the field stays readable;
+/// the ancestor chain of `ax-action` and `--root-ref`
+/// ([`read_taint_facts`]) as a failed read, which is the strictest taint.
+async fn read_labels(ax: &Ax, obj: &ObjRef, facts: &NodeFacts) -> Labels {
+    if !walk::wants_labels(facts) {
+        return Labels {
+            names: Vec::new(),
+            complete: true,
+        };
+    }
+    let Ok(relations) =
+        bus::acc_call::<_, Vec<WireRelation>>(ax, obj, ACCESSIBLE, "GetRelationSet", &()).await
+    else {
+        return Labels {
+            names: Vec::new(),
+            complete: false,
+        };
+    };
+    let targets = label_targets(relations, obj);
+    let reads = futures_util::future::join_all(targets.iter().map(|t| try_read_name(ax, t))).await;
+    let complete = reads.iter().all(|r| r.is_ok());
+    Labels {
+        names: reads.into_iter().filter_map(|r| r.ok()).collect(),
+        complete,
+    }
+}
+
+/// Everything the redaction rules look at, or `None` when any read fails
+/// (the `labelled-by` labels included, see [`read_labels`]).
 async fn read_taint_facts(ax: &Ax, obj: &ObjRef) -> Option<NodeFacts> {
     let (role, states, name, description, ifaces) = tokio::join!(
         read_role(ax, obj),
@@ -316,7 +385,7 @@ async fn read_taint_facts(ax: &Ax, obj: &ObjRef) -> Option<NodeFacts> {
         bus::acc_call::<_, Vec<String>>(ax, obj, ACCESSIBLE, "GetInterfaces", &()),
     );
     let ifaces = parse_ifaces(&ifaces.ok()?);
-    Some(NodeFacts {
+    let mut facts = NodeFacts {
         role: Some(role.ok()?),
         name: name.ok()?,
         description: description.ok()?,
@@ -325,7 +394,14 @@ async fn read_taint_facts(ax: &Ax, obj: &ObjRef) -> Option<NodeFacts> {
         editable_text_iface: ifaces.editable_text,
         text_iface: ifaces.text,
         value_iface: ifaces.value,
-    })
+        labels: Vec::new(),
+    };
+    let labels = read_labels(ax, obj, &facts).await;
+    if !labels.complete {
+        return None;
+    }
+    facts.labels = labels.names;
+    Some(facts)
 }
 
 async fn read_ifaces(ax: &Ax, obj: &ObjRef) -> Ifaces {
@@ -412,7 +488,15 @@ struct NodeRead {
     accessible_id: Option<String>,
 }
 
-async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead> {
+/// One node of the walk. `labels_matter`: the node is not under a taint
+/// already (one decides its value and its children's on its own), so its
+/// `labelled-by` labels may be read ([`read_labels`]).
+async fn read_node(
+    ax: &Ax,
+    obj: &ObjRef,
+    want_description: bool,
+    labels_matter: bool,
+) -> R2<NodeRead> {
     let (role, states, name, ifaces, child_count, accessible_id) = tokio::join!(
         read_role(ax, obj),
         read_states(ax, obj),
@@ -423,18 +507,23 @@ async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead
     );
     let states = states?;
     let role = role.unwrap_or(Role::Unknown);
+    let mut facts = NodeFacts {
+        role: Some(role),
+        name,
+        description: String::new(),
+        states,
+        n_actions: 0,
+        editable_text_iface: ifaces.editable_text,
+        text_iface: ifaces.text,
+        value_iface: ifaces.value,
+        labels: Vec::new(),
+    };
     // The description can make an editable or text-like node a secret
     // (redaction), so it is read for those even without a title filter.
-    let want_description = want_description
-        || walk::label_can_redact(&NodeFacts {
-            role: Some(role),
-            states,
-            editable_text_iface: ifaces.editable_text,
-            text_iface: ifaces.text,
-            value_iface: ifaces.value,
-            ..Default::default()
-        });
-    let (n_actions, description) = tokio::join!(
+    let want_description = want_description || walk::label_can_redact(&facts);
+    // The labels are read next to the description, decided on the name
+    // alone: a secret description would make them moot, but is rare.
+    let (n_actions, description, labels) = tokio::join!(
         async {
             if ifaces.action {
                 read_n_actions(ax, obj).await
@@ -448,19 +537,20 @@ async fn read_node(ax: &Ax, obj: &ObjRef, want_description: bool) -> R2<NodeRead
             } else {
                 String::new()
             }
+        },
+        async {
+            if labels_matter {
+                read_labels(ax, obj, &facts).await.names
+            } else {
+                Vec::new()
+            }
         }
     );
+    facts.n_actions = n_actions;
+    facts.description = description;
+    facts.labels = labels;
     Ok(NodeRead {
-        facts: NodeFacts {
-            role: Some(role),
-            name,
-            description,
-            states,
-            n_actions,
-            editable_text_iface: ifaces.editable_text,
-            text_iface: ifaces.text,
-            value_iface: ifaces.value,
-        },
+        facts,
         ifaces,
         child_count_read: child_count.is_ok(),
         child_count: child_count.unwrap_or(0).max(0),
@@ -910,11 +1000,9 @@ async fn walk_window(
         if batch.is_empty() {
             break;
         }
-        let reads = futures_util::future::join_all(
-            batch
-                .iter()
-                .map(|(item, _)| read_node(ax, &item.obj, want_description)),
-        );
+        let reads = futures_util::future::join_all(batch.iter().map(|(item, _)| {
+            read_node(ax, &item.obj, want_description, item.taint == Taint::None)
+        }));
         let Ok(reads) = tokio::time::timeout_at(deadline, reads).await else {
             budget.deadline();
             break;
@@ -1380,8 +1468,9 @@ fn out_of_scope() -> Outcome<ActionResult> {
 
 /// Taint inherited from the ancestors up to the window, by the walk's own
 /// rule ([`walk::inherited_taint`]): password text, terminals and
-/// secret-labelled editable ancestors, outermost first. A Parent or facts
-/// read that fails before the window is reached is the strictest taint.
+/// secret-labelled editable ancestors (name, description or `labelled-by`
+/// labels), outermost first. A Parent or facts read that fails before the
+/// window is reached is the strictest taint.
 async fn ancestor_taint(ax: &Ax, obj: &ObjRef, window_path: &str) -> Taint {
     // Nearest ancestor first.
     let mut chain: Vec<Option<NodeFacts>> = Vec::new();
@@ -1410,6 +1499,9 @@ async fn ancestor_taint(ax: &Ax, obj: &ObjRef, window_path: &str) -> Taint {
     walk::inherited_taint(&chain, reached)
 }
 
+/// The element's state after an action. `taint` already carries its own
+/// redaction (role, name, description and `labelled-by` labels, read before
+/// acting) besides the inherited one, so those are not read again here.
 async fn post_state(ax: &Ax, obj: &ObjRef, taint: Taint) -> Option<PostState> {
     let (role, states, name, ifaces) = tokio::join!(
         read_role(ax, obj),
@@ -1428,6 +1520,7 @@ async fn post_state(ax: &Ax, obj: &ObjRef, taint: Taint) -> Option<PostState> {
         editable_text_iface: ifaces.editable_text,
         text_iface: ifaces.text,
         value_iface: ifaces.value,
+        labels: Vec::new(),
     };
     let (value, value_redacted) = read_value(ax, obj, &facts, taint).await;
     Some(PostState {
@@ -1950,20 +2043,24 @@ async fn action_inner(
             return Ok(element_changed());
         }
     }
-    // Role (password/terminal) and the secret-label heuristic, like find.
-    let own_taint = child_taint(
-        Taint::None,
-        &NodeFacts {
-            role: Some(role),
-            name,
-            description,
-            states,
-            n_actions: 0,
-            editable_text_iface: ifaces.editable_text,
-            text_iface: ifaces.text,
-            value_iface: ifaces.value,
-        },
-    );
+    // Role (password/terminal) and the secret-label heuristic, like find:
+    // name, description and `labelled-by` labels. Under an inherited taint
+    // the labels change nothing, so they are not read.
+    let mut own = NodeFacts {
+        role: Some(role),
+        name,
+        description,
+        states,
+        n_actions: 0,
+        editable_text_iface: ifaces.editable_text,
+        text_iface: ifaces.text,
+        value_iface: ifaces.value,
+        labels: Vec::new(),
+    };
+    if inherited == Taint::None {
+        own.labels = read_labels(ax, &obj, &own).await.names;
+    }
+    let own_taint = child_taint(Taint::None, &own);
     let taint = if inherited != Taint::None {
         inherited
     } else {
@@ -2105,6 +2202,56 @@ async fn action_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_targets_are_labelled_by_only_capped_and_never_self_or_null() {
+        // AT-SPI numbering, as `GetRelationSet` reports it (not ATK's 4).
+        assert_eq!(LABELLED_BY, 2);
+        let wire = |bus: &str, path: &str| -> WireRef {
+            (
+                bus.to_string(),
+                zbus::zvariant::OwnedObjectPath::try_from(path).unwrap(),
+            )
+        };
+        let own = ObjRef {
+            bus: ":1.2".into(),
+            path: "/a/1".into(),
+        };
+        let relations: Vec<WireRelation> = vec![
+            (1, vec![wire(":1.2", "/a/label_for")]),
+            (
+                LABELLED_BY,
+                vec![
+                    wire(":1.2", "/a/l1"),
+                    wire(":1.2", "/org/a11y/atspi/null"),
+                    wire("", "/a/l2"),
+                    wire(":1.2", "/a/1"),
+                    wire(":1.7", "/b/l3"),
+                ],
+            ),
+            (3, vec![wire(":1.2", "/a/controller")]),
+            (
+                LABELLED_BY,
+                vec![
+                    wire(":1.2", "/a/l4"),
+                    wire(":1.2", "/a/l5"),
+                    wire(":1.2", "/a/l6"),
+                ],
+            ),
+        ];
+        let targets: Vec<String> = label_targets(relations, &own)
+            .iter()
+            .map(ObjRef::id)
+            .collect();
+        // Another bus name is kept; the cap keeps the first four.
+        assert_eq!(walk::MAX_LABEL_TARGETS, 4);
+        assert_eq!(
+            targets,
+            [":1.2/a/l1", ":1.7/b/l3", ":1.2/a/l4", ":1.2/a/l5"]
+        );
+        assert!(label_targets(Vec::new(), &own).is_empty());
+        assert!(label_targets(vec![(1, vec![wire(":1.2", "/a/l1")])], &own).is_empty());
+    }
 
     fn app(name: &str, pid: Option<u32>) -> AppRoot {
         AppRoot {

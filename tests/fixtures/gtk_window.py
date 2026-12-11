@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """GTK3 window for the live AT-SPI test. Prints READY, CLICKED, TEXT:<value>,
 RENAMED, TWIN, LATE, REPLACED,
-AGREE:<bool>, EXPANDED:<bool>, SELECTED:<row>, VALUE:<number>."""
+AGREE:<bool>, EXPANDED:<bool>, SELECTED:<row>, VALUE:<number>,
+CODE:<value>, CITY:<value>, NAMED_CODE:<value>, NOTE:<value>."""
 import sys
 
 import gi
@@ -24,6 +25,8 @@ box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 columns.pack_start(box, True, True, 0)
 right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 columns.pack_start(right, True, True, 0)
+forms = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+columns.pack_start(forms, True, True, 0)
 
 button = Gtk.Button(label="Press me")
 button.connect("clicked", lambda *_: say("CLICKED"))
@@ -111,6 +114,56 @@ inner.pack_start(Gtk.Button(label="Bottom row"), False, False, 0)
 scroller.add(inner)
 right.pack_start(scroller, False, False, 0)
 box.pack_start(Gtk.Label(label="Status: ready"), False, False, 0)
+
+
+def set_id(widget, accessible_id):
+    if hasattr(widget.get_accessible(), "set_accessible_id"):
+        widget.get_accessible().set_accessible_id(accessible_id)
+
+
+def labelled(text, widget, accessible_id):
+    # A mnemonic label: GTK 3 exposes it only as the widget's labelled-by
+    # relation and leaves the widget's accessible name empty.
+    label = Gtk.Label.new_with_mnemonic(text)
+    label.set_mnemonic_widget(widget)
+    set_id(widget, accessible_id)
+    forms.pack_start(label, False, False, 0)
+    forms.pack_start(widget, False, False, 0)
+
+
+# Third column: fields named only through a labelled-by relation.
+code = Gtk.Entry()
+code.set_text("4321-must-not-leak")
+code.connect("changed", lambda e: say("CODE:" + e.get_text()))
+labelled("_Security code:", code, "code")
+
+city = Gtk.Entry()
+city.set_text("Springfield")
+city.connect("changed", lambda e: say("CITY:" + e.get_text()))
+labelled("_City:", city, "city")
+
+# The same secret label as the entry's own accessible name.
+named_code = Gtk.Entry()
+named_code.set_text("8765-must-not-leak")
+named_code.get_accessible().set_name("Security code")
+named_code.connect("changed", lambda e: say("NAMED_CODE:" + e.get_text()))
+set_id(named_code, "named-code")
+forms.pack_start(named_code, False, False, 0)
+
+# A labelled text view with an entry anchored in it: the entry is the text
+# view's accessible child, so it inherits the taint.
+recovery = Gtk.TextView()
+recovery_buffer = recovery.get_buffer()
+recovery_buffer.set_text("recovery-must-not-leak ")
+note = Gtk.Entry()
+note.set_text("note-must-not-leak")
+note.get_accessible().set_name("Note")
+note.connect("changed", lambda e: say("NOTE:" + e.get_text()))
+set_id(note, "note")
+recovery.add_child_at_anchor(
+    note, recovery_buffer.create_child_anchor(recovery_buffer.get_end_iter())
+)
+labelled("_Recovery code:", recovery, "recovery")
 
 
 def replace_press(*_):
