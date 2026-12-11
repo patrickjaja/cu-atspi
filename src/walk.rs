@@ -229,23 +229,152 @@ pub enum ValuePolicy {
     Skip,
 }
 
+/// Found anywhere in the label's ASCII letters and digits, lowercased, with
+/// everything else removed ("Pass word", "my_api_key", "Tokenizer").
+const SECRET_JOINED: &[&str] = &[
+    "password",
+    "passwort",
+    "passphrase",
+    "passcode",
+    "secret",
+    "apikey",
+    "token",
+    "pincode",
+];
+
+/// Found anywhere in the lowercased label as written.
+const SECRET_SUBSTRINGS: &[&str] = &[
+    "passwd",
+    "kennwort",
+    "2fa",
+    "einmalcode",
+    "contrase\u{f1}a",
+    "contrasena",
+    "motdepasse",
+    "senha",
+    "wachtwoord",
+    "has\u{142}o",
+    "haslo",
+    "\u{43f}\u{430}\u{440}\u{43e}\u{43b}\u{44c}",
+    "\u{30d1}\u{30b9}\u{30ef}\u{30fc}\u{30c9}",
+    "\u{5bc6}\u{7801}",
+    "\u{5bc6}\u{78bc}",
+    "\u{be44}\u{bc00}\u{bc88}\u{d638}",
+    "\u{6697}\u{8a3c}\u{756a}\u{53f7}",
+];
+
+/// A whole word of the label ([`label_words`]).
+const SECRET_WORDS: &[&str] = &[
+    "pin",
+    "otp",
+    "mfa",
+    "cvv",
+    "cvc",
+    "totp",
+    "secret",
+    "token",
+    "key",
+    "keys",
+    "apikey",
+    "credential",
+    "credentials",
+];
+
+/// Inside one word: a stem directly followed by a field suffix ("PINpad",
+/// "otpcode", "cvvnumber").
+const SECRET_STEMS: &[&str] = &["pin", "otp", "mfa", "cvv", "cvc", "totp", "secret", "token"];
+const SECRET_STEM_SUFFIXES: &[&str] = &[
+    "code", "pad", "number", "entry", "field", "input", "key", "phrase",
+];
+
+/// Consecutive words of the label.
+const SECRET_PHRASES: &[&[&str]] = &[
+    &["security", "code"],
+    &["verification", "code"],
+    &["recovery", "code"],
+    &["backup", "code"],
+    &["pass", "code"],
+    &["mot", "de", "passe"],
+    &["2", "fa"],
+];
+
+/// The label's words, lowercased: runs of ASCII letters and digits, split
+/// where a digit run starts or ends, before an uppercase letter that follows
+/// a lowercase one ("apiKey") and before the last capital of an uppercase
+/// run that a lowercase letter follows ("APIKey"). Any other character
+/// separates words.
+fn label_words(label: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Class {
+        Lower,
+        Upper,
+        Digit,
+    }
+    fn class(c: char) -> Class {
+        if c.is_ascii_digit() {
+            Class::Digit
+        } else if c.is_ascii_uppercase() {
+            Class::Upper
+        } else {
+            Class::Lower
+        }
+    }
+    let mut words = Vec::new();
+    for run in label.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let chars: Vec<char> = run.chars().collect();
+        let mut word = String::new();
+        for (i, &c) in chars.iter().enumerate() {
+            if let Some(&prev) = i.checked_sub(1).and_then(|p| chars.get(p)) {
+                let (p, k) = (class(prev), class(c));
+                let next = chars.get(i + 1).map(|&n| class(n));
+                let boundary = (p == Class::Digit) != (k == Class::Digit)
+                    || (p == Class::Lower && k == Class::Upper)
+                    || (p == Class::Upper && k == Class::Upper && next == Some(Class::Lower));
+                if boundary {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            word.push(c.to_ascii_lowercase());
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+    }
+    words
+}
+
+/// Does a name or description mark the field as a secret? Matched case
+/// insensitively; see the word lists above.
 fn looks_secret(label: &str) -> bool {
-    let n = normalize(label);
-    [
-        "password",
-        "passwort",
-        "passphrase",
-        "passcode",
-        "secret",
-        "apikey",
-        "token",
-        "pincode",
-    ]
-    .iter()
-    .any(|w| n.contains(w))
-        || label
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w.eq_ignore_ascii_case("pin"))
+    let joined = normalize(label);
+    if SECRET_JOINED.iter().any(|w| joined.contains(w)) {
+        return true;
+    }
+    let lower = label.to_lowercase();
+    if SECRET_SUBSTRINGS.iter().any(|w| lower.contains(w)) {
+        return true;
+    }
+    // "pin" between non-alphanumeric characters, in any capitalization ("pIN").
+    if label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case("pin"))
+    {
+        return true;
+    }
+    let words = label_words(label);
+    words.iter().any(|w| {
+        SECRET_WORDS.contains(&w.as_str())
+            || SECRET_STEMS.iter().any(|stem| {
+                w.match_indices(stem).any(|(at, _)| {
+                    let rest = &w[at + stem.len()..];
+                    SECRET_STEM_SUFFIXES.iter().any(|s| rest.starts_with(s))
+                })
+            })
+    }) || SECRET_PHRASES.iter().any(|phrase| {
+        words
+            .windows(phrase.len())
+            .any(|run| run.iter().zip(phrase.iter()).all(|(a, b)| a == b))
+    })
 }
 
 fn text_like(role: Role) -> bool {
@@ -497,6 +626,231 @@ mod tests {
             role: Some(role),
             states: States::from_bits(bits),
             ..Default::default()
+        }
+    }
+
+    /// Labels whose field value must be withheld: whole words and short
+    /// words inside identifiers, compounds, phrases, other languages.
+    const SECRET_LABELS: &[&str] = &[
+        "Password",
+        "PASSWORD",
+        "Enter your password",
+        "Confirm password",
+        "Wi-Fi password",
+        "Passwordless",
+        "One-time password",
+        "password_hash",
+        "PassWord",
+        "passwd",
+        "Passwd",
+        "Passphrase",
+        "passPhrase",
+        "Passcode",
+        "pass code",
+        "Pass Code",
+        "pass-code",
+        "Passwort",
+        "Neues Passwort",
+        "Kennwort",
+        "Einmalkennwort",
+        "Einmalcode",
+        "Key",
+        "KEY",
+        "Key:",
+        "Keys",
+        "key1",
+        "Key name",
+        "Key ID",
+        "keyName",
+        "key_name",
+        "API key",
+        "apiKey",
+        "APIKey",
+        "API-KEY",
+        "License key",
+        "Product key",
+        "Private key",
+        "Public key",
+        "SSH key",
+        "Recovery key",
+        "Access key",
+        "Access key ID",
+        "Network key",
+        "WPA key",
+        "Security key",
+        "Shortcut key",
+        "Primary key",
+        "(key)",
+        "\u{201c}key\u{201d}",
+        "key\u{200b}word",
+        "\u{e9}key",
+        "CVV",
+        "CVC",
+        "cvv2",
+        "CVV/CVC",
+        "CVV-CVC",
+        "cvvcode",
+        "Security code",
+        "SECURITY CODE",
+        "security_code",
+        "securityCode",
+        "Card security code",
+        "Recovery code",
+        "recovery-code",
+        "Backup code",
+        "Verification code",
+        "Enter your verification code",
+        "Verification Code:",
+        "2-step verification code",
+        "2FA",
+        "2FA code",
+        "my2fa",
+        "2 fa",
+        "OTP",
+        "otp1",
+        "OTP code",
+        "otpCode",
+        "otpcodes",
+        "otpfield",
+        "TOTP",
+        "MFA",
+        "MFA code",
+        "mfacode",
+        "PIN",
+        "Enter PIN",
+        "PIN2",
+        "pin_pad",
+        "pinpad",
+        "Pin to taskbar",
+        "pinnumber",
+        "pininput",
+        "Pincode",
+        "Secret",
+        "Client secret",
+        "clientSecret",
+        "Secret question",
+        "secretpad",
+        "Token",
+        "Access token",
+        "accessToken",
+        "Session token",
+        "tokennumber",
+        "Credential",
+        "Credentials",
+        "Credential(s)",
+        "userCredentials",
+        "mot de passe",
+        "Mot de passe oubli\u{e9} ?",
+        "motdepasse",
+        "MotDePasse",
+        "contrase\u{f1}a",
+        "CONTRASE\u{d1}A",
+        "contrasena",
+        "senha",
+        "Senha atual",
+        "wachtwoord",
+        "Wachtwoord vergeten",
+        "has\u{142}o",
+        "HAS\u{141}O",
+        "haslo",
+        "\u{43f}\u{430}\u{440}\u{43e}\u{43b}\u{44c}",
+        "\u{41f}\u{410}\u{420}\u{41e}\u{41b}\u{42c}",
+        "\u{41d}\u{43e}\u{432}\u{44b}\u{439} \u{43f}\u{430}\u{440}\u{43e}\u{43b}\u{44c}",
+        "\u{30d1}\u{30b9}\u{30ef}\u{30fc}\u{30c9}",
+        "\u{5bc6}\u{7801}",
+        "\u{5bc6}\u{78bc}",
+        "\u{8bf7}\u{8f93}\u{5165}\u{5bc6}\u{7801}",
+        "\u{be44}\u{bc00}\u{bc88}\u{d638}",
+        "\u{6697}\u{8a3c}\u{756a}\u{53f7}",
+    ];
+
+    /// Labels withheld by plain substring matching of the long words,
+    /// also where a stricter word rule would read them.
+    const SECRET_SUBSTRING_LABELS: &[&str] = &[
+        "Tokenizer",
+        "Tokens",
+        "Max tokens",
+        "accesstoken",
+        "Secretary",
+        "Secrets",
+        "topsecret",
+        "clientsecret",
+        "pass word",
+        "apikeys",
+        "myapikey",
+        "pass phrase",
+    ];
+
+    /// Labels that stay readable: no secret word, or one only as part of a
+    /// longer word.
+    const READABLE_LABELS: &[&str] = &[
+        "",
+        "Name",
+        "Username",
+        "Email address",
+        "Search",
+        "Subject",
+        "Message body",
+        "Phone number",
+        "Card number",
+        "Credit card number",
+        "SSN",
+        "IBAN",
+        "Seed phrase",
+        "Recovery phrase",
+        "Mnemonic",
+        "One-time code",
+        "Code",
+        "Promo code",
+        "Postal code",
+        "Zip code",
+        "QR code",
+        "Source code",
+        "Country code",
+        "Recovery codes",
+        "securitycode",
+        "Keyboard",
+        "Keyboard shortcut",
+        "Hotkey",
+        "Monkey",
+        "Keynote",
+        "Keyword",
+        "keypad",
+        "keycode",
+        "Keychain",
+        "KEYNAME",
+        "Pinned",
+        "Spin",
+        "Spinner",
+        "Pinterest",
+        "Opinion",
+        "Answer",
+        "Security question",
+        "Pass",
+        "Passkey",
+        "Passport number",
+        "Compass",
+        "twofa",
+        "12 fa",
+        "otpvalue",
+        "OTPs",
+        "mycredentials",
+        "Sicherheitsschl\u{fc}ssel",
+        "Code de s\u{e9}curit\u{e9}",
+        "Clave",
+        "\u{15e}ifre",
+        "\u{41a}\u{43b}\u{44e}\u{447}",
+        "\u{9a8c}\u{8bc1}\u{7801}",
+        "\u{5e1}\u{5d9}\u{5e1}\u{5de}\u{5d4}",
+    ];
+
+    #[test]
+    fn secret_label_rule() {
+        for label in SECRET_LABELS.iter().chain(SECRET_SUBSTRING_LABELS) {
+            assert!(looks_secret(label), "should withhold: {label:?}");
+        }
+        for label in READABLE_LABELS {
+            assert!(!looks_secret(label), "should read: {label:?}");
         }
     }
 
